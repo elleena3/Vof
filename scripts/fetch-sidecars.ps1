@@ -24,8 +24,24 @@ New-Item -ItemType Directory -Force -Path $TempDir | Out-Null
 
 function Download-And-Extract($Url, $ZipName, $ExtractDir) {
     $zipPath = Join-Path $TempDir $ZipName
-    Write-Host "[VoxForge] Downloading $ZipName ..."
-    Invoke-WebRequest -Uri $Url -OutFile $zipPath -UseBasicParsing
+    $maxAttempts = 4
+    $downloaded = $false
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+        try {
+            Write-Host "[VoxForge] Downloading $ZipName (attempt $attempt/$maxAttempts) ..."
+            Invoke-WebRequest -Uri $Url -OutFile $zipPath -UseBasicParsing -TimeoutSec 120
+            $downloaded = $true
+            break
+        } catch {
+            Write-Warning "[VoxForge] Download attempt $attempt failed for $ZipName : $($_.Exception.Message)"
+            if ($attempt -lt $maxAttempts) {
+                Start-Sleep -Seconds (5 * $attempt)
+            }
+        }
+    }
+    if (-not $downloaded) {
+        throw "Failed to download $ZipName from $Url after $maxAttempts attempts."
+    }
     if (Test-Path $ExtractDir) { Remove-Item -Recurse -Force $ExtractDir }
     Expand-Archive -Path $zipPath -DestinationPath $ExtractDir -Force
 }
