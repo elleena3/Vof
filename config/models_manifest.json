@@ -1,0 +1,489 @@
+{
+  "manifest_version": "2026.12.2",
+  "updated_at": "2026-12-12T12:00:00Z",
+  "models": [
+    {
+      "model_id": "rule_based_parser",
+      "display_name": "내장 규칙 기반 대본 분석기 (초저사양·즉시 실행)",
+      "role": "LlmAnalysis",
+      "backend": "builtin_rule",
+      "supported_devices": ["cpu"],
+      "is_new": false,
+      "is_builtin": true,
+      "min_available_ram_gb": 0.2,
+      "min_vram_gb_for_gpu": null,
+      "requires_nvme": false,
+      "min_free_disk_gb": 0.0,
+      "requires_avx2": false,
+      "default_ctx": 0,
+      "extra_args": [],
+      "ple_relative_path": null,
+      "sample_rate": null,
+      "supports_cloning": false,
+      "supports_voice_design": false,
+      "supported_langs": ["ko", "en", "ja"],
+      "scores": { "speed": 5, "quality": 2, "ram_burden": 1 },
+      "tags": ["초저사양", "다운로드 불필요", "단일낭독 추천"],
+      "short_guide": "GPU나 대용량 RAM이 없는 PC에서도 다운로드 없이 즉시 따옴표 대사와 해설을 분리합니다.",
+      "demo_audio_url": null,
+      "files": []
+    },
+    {
+      "model_id": "qwen35_4b_q4",
+      "display_name": "Qwen3.5-4B (경량 CPU 대본 분석)",
+      "role": "LlmAnalysis",
+      "backend": "llama_server",
+      "supported_devices": ["cpu", "vulkan", "cuda"],
+      "is_new": false,
+      "is_builtin": false,
+      "min_available_ram_gb": 4.5,
+      "min_vram_gb_for_gpu": 4.0,
+      "requires_nvme": false,
+      "min_free_disk_gb": 4.0,
+      "requires_avx2": true,
+      "default_ctx": 4096,
+      "extra_args": ["-ctk", "q8_0", "-ctv", "q8_0"],
+      "ple_relative_path": null,
+      "sample_rate": null,
+      "supports_cloning": false,
+      "supports_voice_design": false,
+      "supported_langs": ["ko", "en", "ja"],
+      "scores": { "speed": 4, "quality": 3, "ram_burden": 2 },
+      "tags": ["저사양 추천", "빠른 분석", "RAM 8GB PC"],
+      "short_guide": "RAM이 넉넉하지 않은 일반 노트북에서도 무리 없이 화자와 감정을 분류합니다.",
+      "demo_audio_url": null,
+      "files": [
+        {
+          "relative_path": "llm/qwen35-4b/Qwen3.5-4B-Instruct-Q4_K_M.gguf",
+          "role_tag": "model_primary",
+          "size_bytes": 2700000000,
+          "sha256": "PIN_ON_RELEASE",
+          "urls": [
+            "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf",
+            "https://hf-mirror.com/unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "model_id": "qwen35_9b_q4",
+      "display_name": "Qwen3.5-9B (표준 균형 대본 분석)",
+      "role": "LlmAnalysis",
+      "backend": "llama_server",
+      "supported_devices": ["cpu", "vulkan", "cuda"],
+      "is_new": false,
+      "is_builtin": false,
+      "min_available_ram_gb": 8.0,
+      "min_vram_gb_for_gpu": 8.0,
+      "requires_nvme": false,
+      "min_free_disk_gb": 7.5,
+      "requires_avx2": true,
+      "default_ctx": 6144,
+      "extra_args": ["-ctk", "q8_0", "-ctv", "q8_0"],
+      "ple_relative_path": null,
+      "sample_rate": null,
+      "supports_cloning": false,
+      "supports_voice_design": false,
+      "supported_langs": ["ko", "en", "ja"],
+      "scores": { "speed": 3, "quality": 4, "ram_burden": 3 },
+      "tags": ["표준 추천", "한국어 정확", "다화자 균형"],
+      "short_guide": "대부분의 16GB RAM PC에서 가장 균형 잡힌 화자 분리와 감정 분석을 제공합니다.",
+      "demo_audio_url": null,
+      "files": [
+        {
+          "relative_path": "llm/qwen35-9b/Qwen3.5-9B-Instruct-Q4_K_M.gguf",
+          "role_tag": "model_primary",
+          "size_bytes": 5800000000,
+          "sha256": "PIN_ON_RELEASE",
+          "urls": [
+            "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/main/Qwen3.5-9B-Q4_K_M.gguf",
+            "https://hf-mirror.com/unsloth/Qwen3.5-9B-GGUF/resolve/main/Qwen3.5-9B-Q4_K_M.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "model_id": "qwen4_35b_iq2",
+      "display_name": "Qwen4-35B-A3B (2-bit + NVMe PLE)",
+      "role": "LlmAnalysis",
+      "backend": "llama_server",
+      "supported_devices": ["cpu", "vulkan", "cuda"],
+      "is_new": true,
+      "is_builtin": false,
+      "min_available_ram_gb": 14.5,
+      "min_vram_gb_for_gpu": 8.0,
+      "requires_nvme": true,
+      "min_free_disk_gb": 30.0,
+      "requires_avx2": true,
+      "default_ctx": 6144,
+      "extra_args": ["--mmap", "--no-mmproj", "--no-mlock", "-ctk", "q8_0", "-ctv", "q8_0"],
+      "ple_relative_path": "llm/qwen4-35b-a3b/Qwen4-35B-A3B-engram-Q8_0.gguf",
+      "sample_rate": null,
+      "supports_cloning": false,
+      "supports_voice_design": false,
+      "supported_langs": ["ko", "en", "ja"],
+      "scores": { "speed": 2, "quality": 5, "ram_burden": 4 },
+      "tags": ["장편 소설", "NVMe 필수", "PLE 오프로딩"],
+      "short_guide": "35B MoE 모델을 2-bit 양자화와 SSD PLE 오프로딩으로 16~24GB RAM PC에서 실행합니다.",
+      "demo_audio_url": null,
+      "files": [
+        {
+          "relative_path": "llm/qwen4-35b-a3b/Qwen4-35B-A3B-UD-IQ2_XXS.gguf",
+          "role_tag": "model_primary",
+          "size_bytes": 13500000000,
+          "sha256": "PIN_ON_RELEASE",
+          "urls": [
+            "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS.gguf",
+            "https://hf-mirror.com/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS.gguf"
+          ]
+        },
+        {
+          "relative_path": "llm/qwen4-35b-a3b/Qwen4-35B-A3B-engram-Q8_0.gguf",
+          "role_tag": "ple_table",
+          "size_bytes": 15000000000,
+          "sha256": "PIN_ON_RELEASE",
+          "urls": [
+            "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/engram/Qwen4-35B-A3B-engram-Q8_0.gguf",
+            "https://hf-mirror.com/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/engram/Qwen4-35B-A3B-engram-Q8_0.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "model_id": "qwen4_35b_iq3",
+      "display_name": "Qwen4-35B-A3B (3-bit + NVMe PLE)",
+      "role": "LlmAnalysis",
+      "backend": "llama_server",
+      "supported_devices": ["cpu", "vulkan", "cuda"],
+      "is_new": true,
+      "is_builtin": false,
+      "min_available_ram_gb": 19.0,
+      "min_vram_gb_for_gpu": 12.0,
+      "requires_nvme": true,
+      "min_free_disk_gb": 38.0,
+      "requires_avx2": true,
+      "default_ctx": 6144,
+      "extra_args": ["--mmap", "--no-mmproj", "--no-mlock", "-ctk", "q8_0", "-ctv", "q8_0"],
+      "ple_relative_path": "llm/qwen4-35b-a3b/Qwen4-35B-A3B-engram-Q8_0.gguf",
+      "sample_rate": null,
+      "supports_cloning": false,
+      "supports_voice_design": false,
+      "supported_langs": ["ko", "en", "ja"],
+      "scores": { "speed": 2, "quality": 5, "ram_burden": 5 },
+      "tags": ["최상급 대본분석", "복잡한 장편", "NVMe 필수"],
+      "short_guide": "등장인물이 많은 장편 소설의 문맥과 별칭을 가장 정확하게 정리합니다.",
+      "demo_audio_url": null,
+      "files": [
+        {
+          "relative_path": "llm/qwen4-35b-a3b/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf",
+          "role_tag": "model_primary",
+          "size_bytes": 10000000000,
+          "sha256": "PIN_ON_RELEASE",
+          "urls": [
+            "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf",
+            "https://hf-mirror.com/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf"
+          ]
+        },
+        {
+          "relative_path": "llm/qwen4-35b-a3b/Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf",
+          "role_tag": "model_shard",
+          "size_bytes": 8790481920,
+          "sha256": "PIN_ON_RELEASE",
+          "urls": [
+            "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf",
+            "https://hf-mirror.com/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf"
+          ]
+        },
+        {
+          "relative_path": "llm/qwen4-35b-a3b/Qwen4-35B-A3B-engram-Q8_0.gguf",
+          "role_tag": "ple_table",
+          "size_bytes": 15000000000,
+          "sha256": "PIN_ON_RELEASE",
+          "urls": [
+            "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/engram/Qwen4-35B-A3B-engram-Q8_0.gguf",
+            "https://hf-mirror.com/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/engram/Qwen4-35B-A3B-engram-Q8_0.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "model_id": "supertonic3_onnx",
+      "display_name": "Supertonic 3 (초고속 저사양 CPU 추천)",
+      "role": "TtsMain",
+      "backend": "supertonic_ort",
+      "supported_devices": ["cpu", "directml"],
+      "is_new": true,
+      "is_builtin": false,
+      "min_available_ram_gb": 1.2,
+      "min_vram_gb_for_gpu": null,
+      "requires_nvme": false,
+      "min_free_disk_gb": 0.8,
+      "requires_avx2": true,
+      "default_ctx": 0,
+      "extra_args": [],
+      "ple_relative_path": null,
+      "sample_rate": 44100,
+      "supports_cloning": false,
+      "supports_voice_design": false,
+      "supported_langs": ["ko", "en", "ja"],
+      "scores": { "speed": 5, "quality": 4, "ram_burden": 1 },
+      "tags": ["초고속", "저사양 추천", "한국어 44.1kHz"],
+      "short_guide": "GPU 없는 저사양 PC에서도 매우 빠르고 또렷하게 한국어를 읽는 99M 경량 ONNX 엔진입니다.",
+      "demo_audio_url": null,
+      "files": [
+        {
+          "relative_path": "tts/supertonic3/text_encoder.onnx",
+          "role_tag": "onnx",
+          "size_bytes": 120000000,
+          "sha256": "PIN_ON_RELEASE",
+          "urls": ["https://huggingface.co/Supertone/supertonic-3/resolve/main/onnx/text_encoder.onnx"]
+        },
+        {
+          "relative_path": "tts/supertonic3/latent_denoiser.onnx",
+          "role_tag": "onnx",
+          "size_bytes": 180000000,
+          "sha256": "PIN_ON_RELEASE",
+          "urls": ["https://huggingface.co/Supertone/supertonic-3/resolve/main/onnx/latent_denoiser.onnx"]
+        },
+        {
+          "relative_path": "tts/supertonic3/voice_decoder.onnx",
+          "role_tag": "onnx",
+          "size_bytes": 110000000,
+          "sha256": "PIN_ON_RELEASE",
+          "urls": ["https://huggingface.co/Supertone/supertonic-3/resolve/main/onnx/voice_decoder.onnx"]
+        },
+        {
+          "relative_path": "tts/supertonic3/tts.json",
+          "role_tag": "config",
+          "size_bytes": 16000,
+          "sha256": "PIN_ON_RELEASE",
+          "urls": ["https://huggingface.co/Supertone/supertonic-3/resolve/main/onnx/tts.json"]
+        }
+      ]
+    },
+    {
+      "model_id": "qwen3_06b_base",
+      "display_name": "Qwen3-TTS 0.6B (본편 클로닝 추천)",
+      "role": "TtsMain",
+      "backend": "qwentts_server",
+      "supported_devices": ["cpu", "vulkan", "cuda"],
+      "is_new": false,
+      "is_builtin": false,
+      "min_available_ram_gb": 2.5,
+      "min_vram_gb_for_gpu": 4.0,
+      "requires_nvme": false,
+      "min_free_disk_gb": 2.5,
+      "requires_avx2": true,
+      "default_ctx": 0,
+      "extra_args": [],
+      "ple_relative_path": null,
+      "sample_rate": 24000,
+      "supports_cloning": true,
+      "supports_voice_design": false,
+      "supported_langs": ["ko", "en", "ja"],
+      "scores": { "speed": 3, "quality": 4, "ram_burden": 2 },
+      "tags": ["다화자 추천", "목소리 고정", "한국어 자연스러움"],
+      "short_guide": "고정해 둔 캐릭터 목소리로 장편 소설 전체를 일관되게 낭독합니다.",
+      "demo_audio_url": null,
+      "files": [
+        {
+          "relative_path": "tts/qwen3-06b/qwen-talker-0.6b-base-q8_0.gguf",
+          "role_tag": "talker",
+          "size_bytes": 950000000,
+          "sha256": "PIN_ON_RELEASE",
+          "urls": ["https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF/resolve/main/qwen-talker-0.6b-base-q8_0.gguf"]
+        },
+        {
+          "relative_path": "tts/qwen3-shared/qwen-tokenizer-12hz-f32.gguf",
+          "role_tag": "tokenizer",
+          "size_bytes": 380000000,
+          "sha256": "PIN_ON_RELEASE",
+          "urls": ["https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF/resolve/main/qwen-tokenizer-12hz-f32.gguf"]
+        }
+      ]
+    },
+    {
+      "model_id": "qwen3_17b_anchor",
+      "display_name": "Qwen3-TTS 1.7B VoiceDesign (캐릭터 목소리 창조)",
+      "role": "TtsAnchor",
+      "backend": "qwentts_server",
+      "supported_devices": ["cpu", "vulkan", "cuda"],
+      "is_new": false,
+      "is_builtin": false,
+      "min_available_ram_gb": 5.0,
+      "min_vram_gb_for_gpu": 6.0,
+      "requires_nvme": false,
+      "min_free_disk_gb": 3.5,
+      "requires_avx2": true,
+      "default_ctx": 0,
+      "extra_args": [],
+      "ple_relative_path": null,
+      "sample_rate": 24000,
+      "supports_cloning": false,
+      "supports_voice_design": true,
+      "supported_langs": ["ko", "en", "ja"],
+      "scores": { "speed": 2, "quality": 5, "ram_burden": 3 },
+      "tags": ["목소리 창조", "감정 표현", "앵커 생성"],
+      "short_guide": "한 줄 분위기 설명만으로 새 캐릭터의 기준 목소리(5~10초 앵커)를 만들어냅니다.",
+      "demo_audio_url": null,
+      "files": [
+        {
+          "relative_path": "tts/qwen3-17b/qwen-talker-1.7b-voicedesign-q8_0.gguf",
+          "role_tag": "talker",
+          "size_bytes": 2100000000,
+          "sha256": "PIN_ON_RELEASE",
+          "urls": ["https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF/resolve/main/qwen-talker-1.7b-voicedesign-q8_0.gguf"]
+        },
+        {
+          "relative_path": "tts/qwen3-shared/qwen-tokenizer-12hz-f32.gguf",
+          "role_tag": "tokenizer",
+          "size_bytes": 380000000,
+          "sha256": "PIN_ON_RELEASE",
+          "urls": ["https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF/resolve/main/qwen-tokenizer-12hz-f32.gguf"]
+        }
+      ]
+    },
+    {
+      "model_id": "kokoro_82m_en",
+      "display_name": "Kokoro 82M (영어 원서 초고속)",
+      "role": "TtsMain",
+      "backend": "kokoro_ort",
+      "supported_devices": ["cpu"],
+      "is_new": false,
+      "is_builtin": false,
+      "min_available_ram_gb": 0.8,
+      "min_vram_gb_for_gpu": null,
+      "requires_nvme": false,
+      "min_free_disk_gb": 0.5,
+      "requires_avx2": true,
+      "default_ctx": 0,
+      "extra_args": [],
+      "ple_relative_path": null,
+      "sample_rate": 24000,
+      "supports_cloning": false,
+      "supports_voice_design": false,
+      "supported_langs": ["en"],
+      "scores": { "speed": 5, "quality": 4, "ram_burden": 1 },
+      "tags": ["영어원서", "초경량"],
+      "short_guide": "영어 원서 오디오북을 초고속 CPU 연산으로 자연스럽게 낭독합니다.",
+      "demo_audio_url": null,
+      "files": [
+        {
+          "relative_path": "tts/kokoro-82m/kokoro-v1.0.onnx",
+          "role_tag": "onnx",
+          "size_bytes": 325000000,
+          "sha256": "PIN_ON_RELEASE",
+          "urls": ["https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main/onnx/model.onnx"]
+        }
+      ]
+    },
+    {
+      "model_id": "cohere_transcribe2_nano",
+      "display_name": "Cohere Transcribe 2 Nano (450M 고속 검수)",
+      "role": "AsrVerifier",
+      "backend": "crispasr_gguf",
+      "supported_devices": ["cpu", "vulkan", "cuda"],
+      "is_new": true,
+      "is_builtin": false,
+      "min_available_ram_gb": 0.8,
+      "min_vram_gb_for_gpu": 2.0,
+      "requires_nvme": false,
+      "min_free_disk_gb": 1.0,
+      "requires_avx2": false,
+      "default_ctx": 0,
+      "extra_args": ["--mode", "verbatim"],
+      "ple_relative_path": null,
+      "sample_rate": 16000,
+      "supports_cloning": false,
+      "supports_voice_design": false,
+      "supported_langs": ["ko", "en", "ja"],
+      "scores": { "speed": 5, "quality": 4, "ram_burden": 1 },
+      "tags": ["필수 1차 검수", "초경량", "단일 GGUF", "CPU/GPU 겸용"],
+      "short_guide": "CrispASR GGUF로 모든 문장의 발음 누락과 말꼬리 잘림을 초고속 1차 검사합니다.",
+      "demo_audio_url": null,
+      "files": [
+        {
+          "relative_path": "asr/transcribe2-nano/cohere-transcribe-2.0-nano-q8_0.gguf",
+          "role_tag": "gguf",
+          "size_bytes": 520000000,
+          "sha256": "PIN_ON_RELEASE",
+          "urls": [
+            "https://huggingface.co/cstr/cohere-transcribe-2.0-nano-GGUF/resolve/main/cohere-transcribe-2.0-nano-q8_0.gguf",
+            "https://hf-mirror.com/cstr/cohere-transcribe-2.0-nano-GGUF/resolve/main/cohere-transcribe-2.0-nano-q8_0.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "model_id": "cohere_transcribe2_2b",
+      "display_name": "Cohere Transcribe 2 (2B 정밀 심판 · 단어 정렬)",
+      "role": "AsrVerifier",
+      "backend": "crispasr_gguf",
+      "supported_devices": ["cpu", "vulkan", "cuda"],
+      "is_new": true,
+      "is_builtin": false,
+      "min_available_ram_gb": 3.0,
+      "min_vram_gb_for_gpu": 4.0,
+      "requires_nvme": false,
+      "min_free_disk_gb": 3.0,
+      "requires_avx2": false,
+      "default_ctx": 0,
+      "extra_args": ["--mode", "verbatim", "--word-timestamps"],
+      "ple_relative_path": null,
+      "sample_rate": 16000,
+      "supports_cloning": false,
+      "supports_voice_design": false,
+      "supported_langs": ["ko", "en", "ja"],
+      "scores": { "speed": 3, "quality": 5, "ram_burden": 2 },
+      "tags": ["2차 정밀 검수", "단어 타임스탬프", "CPU/GPU 겸용"],
+      "short_guide": "의심 문장만 정밀 재판독하고 10ms 단위 단어 시간 정렬을 추출합니다.",
+      "demo_audio_url": null,
+      "files": [
+        {
+          "relative_path": "asr/transcribe2-2b/cohere-transcribe-2.0-q8_0.gguf",
+          "role_tag": "gguf",
+          "size_bytes": 2300000000,
+          "sha256": "PIN_ON_RELEASE",
+          "urls": [
+            "https://huggingface.co/cstr/cohere-transcribe-2.0-GGUF/resolve/main/cohere-transcribe-2.0-q8_0.gguf",
+            "https://hf-mirror.com/cstr/cohere-transcribe-2.0-GGUF/resolve/main/cohere-transcribe-2.0-q8_0.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "model_id": "wespeaker_resnet34",
+      "display_name": "WeSpeaker ResNet34 (화자 음색 일관성 감시)",
+      "role": "SpeakerGuard",
+      "backend": "wespeaker_ort",
+      "supported_devices": ["cpu"],
+      "is_new": false,
+      "is_builtin": false,
+      "min_available_ram_gb": 0.2,
+      "min_vram_gb_for_gpu": null,
+      "requires_nvme": false,
+      "min_free_disk_gb": 0.1,
+      "requires_avx2": true,
+      "default_ctx": 0,
+      "extra_args": [],
+      "ple_relative_path": null,
+      "sample_rate": 16000,
+      "supports_cloning": false,
+      "supports_voice_design": false,
+      "supported_langs": ["ko", "en", "ja"],
+      "scores": { "speed": 5, "quality": 5, "ram_burden": 1 },
+      "tags": ["목소리 고정", "화자 지문 256D"],
+      "short_guide": "각 문장이 등록된 캐릭터의 원래 목소리와 일치하는지 256차원 음색 지문으로 감시합니다.",
+      "demo_audio_url": null,
+      "files": [
+        {
+          "relative_path": "speaker/wespeaker/wespeaker_voxceleb_resnet34_lm.onnx",
+          "role_tag": "onnx",
+          "size_bytes": 26000000,
+          "sha256": "PIN_ON_RELEASE",
+          "urls": ["https://huggingface.co/Alkd/speaker-embedding-onnx/resolve/main/wespeaker_voxceleb_resnet34_lm.onnx"]
+        }
+      ]
+    }
+  ]
+}

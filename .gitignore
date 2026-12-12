@@ -1,0 +1,16 @@
+/target
+/src-tauri/target
+/src-tauri/gen
+/src-tauri/resources/engines/**
+!/src-tauri/resources/engines/.gitkeep
+/src-ui/node_modules
+/src-ui/dist
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.bak
+*.part
+.DS_Store
+Thumbs.db
+.env
+.env.local

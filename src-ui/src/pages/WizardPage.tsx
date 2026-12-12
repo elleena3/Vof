@@ -1,0 +1,620 @@
+import { useRef, useState } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
+import {
+  Play,
+  Pause,
+  RotateCcw,
+  Check,
+  Download,
+  Undo2,
+  FolderSearch,
+  RefreshCw,
+} from "lucide-react";
+import { useAppStore } from "../stores/appStore";
+import { ipc, toAssetUrl } from "../lib/tauri";
+import type { EmotionTag, ExportMode, ProjectDetailsDto, StudioChunkDto } from "../types/ipc";
+
+const STEPS = [
+  { id: 1 as const, label: "1. 책 열기" },
+  { id: 2 as const, label: "2. 대본 · 인물" },
+  { id: 3 as const, label: "3. 목소리 고정" },
+  { id: 4 as const, label: "4. 제작 · 검수" },
+  { id: 5 as const, label: "5. 편집 · 저장" },
+];
+
+export function WizardPage() {
+  const {
+    wizardStep,
+    setWizardStep,
+    activeProject,
+    setActiveProject,
+    activeChapterIdx,
+    setActiveChapterIdx,
+    chunks,
+    setChunks,
+    buildProgress,
+    setBuildProgress,
+    setNowPlaying,
+    batteryPct,
+    onAcPower,
+    showToast,
+    setTab,
+  } = useAppStore();
+
+  const [onlyFlagged, setOnlyFlagged] = useState(false);
+  const [exportMode, setExportMode] = useState<ExportMode>("M4bAudiobook");
+  const [cleanupOrphans, setCleanupOrphans] = useState(true);
+  const [lastExportPath, setLastExportPath] = useState<string | null>(null);
+  const [editingChunkId, setEditingChunkId] = useState<string | null>(null);
+  const [editTtsText, setEditTtsText] = useState("");
+  const [editDisplayToo, setEditDisplayToo] = useState(false);
+
+  const listParentRef = useRef<HTMLDivElement | null>(null);
+  const rowVirtualizer = useVirtualizer({
+    count: chunks.length,
+    getScrollElement: () => listParentRef.current,
+    estimateSize: () => 136,
+    overscan: 6,
+  });
+
+  if (!activeProject) {
+    return (
+      <div className="p-10 text-center space-y-4">
+        <p className="text-[var(--color-text-secondary)]">
+          먼저 내 책장에서 프로젝트를 열거나 30초 체험 동화를 시작해 주세요.
+        </p>
+        <button
+          onClick={() => setTab("dashboard")}
+          className="px-4 py-2 rounded-xl bg-[var(--color-accent-500)] text-[#121316] font-bold text-sm"
+        >
+          내 책장으로 이동
+        </button>
+      </div>
+    );
+  }
+
+  const projectId = activeProject.summary.project_id;
+
+  const reloadChunks = async (chapIdx = activeChapterIdx, flagged = onlyFlagged) => {
+    const list = await ipc<StudioChunkDto[]>("get_chapter_chunks_cmd", {
+      projectId,
+      chapterIdx: chapIdx,
+      onlyFlagged: flagged,
+    });
+    setChunks(list);
+  };
+
+  const reloadDetails = async () => {
+    const details = await ipc<ProjectDetailsDto>("get_project_details", { projectId });
+    setActiveProject(details);
+  };
+
+  const handleStartBuild = async (chapterLimit: number | null) => {
+    setWizardStep(4);
+    setBuildProgress({ completed: 0, total: chunks.length || 1, currentId: "", etaSec: 0 });
+    try {
+      const msg = await ipc<string>("start_build_pipeline", { projectId, chapterLimit });
+      await reloadDetails();
+      await reloadChunks();
+      showToast("pass", msg);
+      setWizardStep(5);
+    } catch (e) {
+      showToast("error", String(e));
+    } finally {
+      setBuildProgress(null);
+    }
+  };
+
+  const handleResynth = async (c: StudioChunkDto) => {
+    try {
+      await ipc("resynth_single_chunk", {
+        input: {
+          project_id: projectId,
+          chunk_id: c.chunk_id,
+          display_text: editDisplayToo ? editTtsText : c.display_text,
+          tts_input_text: editTtsText,
+          update_display_text: editDisplayToo,
+          speaker_id: c.speaker_id,
+          emotion: c.emotion as EmotionTag,
+          speed_rate: c.speed_rate,
+        },
+      });
+      setEditingChunkId(null);
+      await reloadChunks();
+      showToast("pass", "해당 문장을 새로 녹음했습니다. 수정 전(A)/수정 후(B)를 비교해 보세요!");
+    } catch (e) {
+      showToast("error", String(e));
+    }
+  };
+
+  const handleExport = async () => {
+    try {
+      const outPath = await ipc<string>("export_audiobook", {
+        options: {
+          project_id: projectId,
+          mode: exportMode,
+          output_dir: null,
+          cleanup_orphans_after: cleanupOrphans,
+        },
+      });
+      setLastExportPath(outPath);
+      showToast("pass", `오디오북 저장 완료: ${outPath}`);
+    } catch (e) {
+      showToast("error", String(e));
+    }
+  };
+
+  const statusBadge = (c: StudioChunkDto) => {
+    if (c.status === "Passed") {
+      return <span className="text-[var(--color-status-pass)]">✓ 통과</span>;
+    }
+    if (c.status === "AmbiguousSpeaker" || c.status === "Warning") {
+      return <span className="text-[var(--color-status-warn)]">▲ 확인 필요</span>;
+    }
+    if (c.status === "NeedsManualFix") {
+      return <span className="text-[var(--color-status-fail)]">✕ 수정 필요</span>;
+    }
+    return <span className="text-[var(--color-text-muted)]">● 대기</span>;
+  };
+
+  return (
+    <div className="flex flex-col h-full">
+      {/* 56px 5단계 위자드 스텝 바 */}
+      <div className="h-14 min-h-14 px-5 flex items-center justify-between bg-[var(--color-bg-surface)] border-b border-[var(--color-border-subtle)]">
+        <div className="flex items-center gap-2 overflow-x-auto">
+          {STEPS.map((s) => (
+            <button
+              key={s.id}
+              onClick={() => setWizardStep(s.id)}
+              className={`px-3 py-1.5 rounded-full text-xs font-bold whitespace-nowrap transition ${
+                wizardStep === s.id
+                  ? "bg-[var(--color-accent-500)] text-[#121316]"
+                  : "bg-[var(--color-bg-elevated)] text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]"
+              }`}
+            >
+              {s.label}
+            </button>
+          ))}
+        </div>
+        <div className="flex items-center gap-2 text-xs">
+          <select
+            value={activeChapterIdx}
+            onChange={(e) => {
+              const idx = Number(e.target.value);
+              setActiveChapterIdx(idx);
+              reloadChunks(idx, onlyFlagged);
+            }}
+            className="px-2.5 py-1.5 rounded-lg bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)]"
+          >
+            {activeProject.chapters.map((ch) => (
+              <option key={ch.chapter_idx} value={ch.chapter_idx} className="bg-[#1A1C21]">
+                {ch.title} ({ch.chunk_count}문장)
+              </option>
+            ))}
+          </select>
+        </div>
+      </div>
+
+      {/* 단계별 메인 컨텐츠 */}
+      <div className="flex-1 overflow-hidden p-5">
+        {wizardStep === 1 && (
+          <div className="max-w-3xl mx-auto space-y-4">
+            <h2 className="text-lg font-bold">1단계: 책 정보 & 포함 챕터 확인</h2>
+            <div className="p-4 rounded-xl bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] space-y-2 text-sm">
+              <div><b>제목:</b> {activeProject.summary.title}</div>
+              <div><b>낭독 방식:</b> {activeProject.summary.book_mode}</div>
+              <div><b>총 챕터:</b> {activeProject.chapters.length}개</div>
+            </div>
+            <button
+              onClick={() => setWizardStep(2)}
+              className="px-5 py-2.5 rounded-xl bg-[var(--color-accent-500)] text-[#121316] font-bold text-sm"
+            >
+              다음: 등장인물 & 대본 확인 →
+            </button>
+          </div>
+        )}
+
+        {wizardStep === 2 && (
+          <div className="grid grid-cols-12 gap-4 h-full">
+            <div className="col-span-4 bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] rounded-2xl p-4 flex flex-col gap-3 overflow-y-auto">
+              <div className="flex items-center justify-between">
+                <h3 className="font-bold text-sm">등장인물 ({activeProject.characters.length})</h3>
+                <button
+                  onClick={async () => {
+                    try {
+                      await ipc("undo_last_character_merge", { projectId });
+                      await reloadDetails();
+                      await reloadChunks();
+                      showToast("info", "방금 인물 합치기를 되돌렸습니다.");
+                    } catch (e) {
+                      showToast("warn", String(e));
+                    }
+                  }}
+                  className="text-xs px-2 py-1 rounded bg-[var(--color-bg-elevated)] flex items-center gap-1"
+                >
+                  <Undo2 className="w-3 h-3" /> 합치기 취소
+                </button>
+              </div>
+              {activeProject.characters.map((ch) => (
+                <div
+                  key={ch.canonical_id}
+                  className="p-3 rounded-xl bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)] flex items-center justify-between"
+                >
+                  <div>
+                    <div className="font-bold text-sm flex items-center gap-2">
+                      <span
+                        className="w-2.5 h-2.5 rounded-full inline-block"
+                        style={{ backgroundColor: ch.color_hex }}
+                      />
+                      {ch.display_name}
+                    </div>
+                    <div className="text-[11px] text-[var(--color-text-secondary)]">
+                      {ch.role_type} · 대사 {ch.line_count}문장
+                    </div>
+                  </div>
+                </div>
+              ))}
+              <button
+                onClick={() => setWizardStep(3)}
+                className="mt-auto w-full py-2.5 rounded-xl bg-[var(--color-accent-500)] text-[#121316] font-bold text-sm"
+              >
+                다음: 캐릭터 목소리 고정 →
+              </button>
+            </div>
+
+            <div className="col-span-8 bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] rounded-2xl p-4 flex flex-col">
+              <div className="flex items-center justify-between pb-3">
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => {
+                      setOnlyFlagged(false);
+                      reloadChunks(activeChapterIdx, false);
+                    }}
+                    className={`px-3 py-1 rounded-full text-xs font-semibold ${
+                      !onlyFlagged ? "bg-[var(--color-accent-500)] text-[#121316]" : "bg-[var(--color-bg-elevated)]"
+                    }`}
+                  >
+                    전체 보기 ({chunks.length})
+                  </button>
+                  <button
+                    onClick={() => {
+                      setOnlyFlagged(true);
+                      reloadChunks(activeChapterIdx, true);
+                    }}
+                    className={`px-3 py-1 rounded-full text-xs font-semibold ${
+                      onlyFlagged ? "bg-[var(--color-status-warn)] text-[#121316]" : "bg-[var(--color-bg-elevated)]"
+                    }`}
+                  >
+                    ▲ 확인 필요만
+                  </button>
+                </div>
+              </div>
+              <div ref={listParentRef} className="flex-1 overflow-y-auto">
+                <div
+                  style={{ height: `${rowVirtualizer.getTotalSize()}px`, position: "relative" }}
+                >
+                  {rowVirtualizer.getVirtualItems().map((vRow) => {
+                    const c = chunks[vRow.index];
+                    return (
+                      <div
+                        key={c.chunk_id}
+                        style={{
+                          position: "absolute",
+                          top: 0,
+                          left: 0,
+                          width: "100%",
+                          transform: `translateY(${vRow.start}px)`,
+                        }}
+                        className="pb-2"
+                      >
+                        <div className="p-3 rounded-xl bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)]">
+                          <div className="flex items-center justify-between text-xs mb-1">
+                            <span className="font-bold" style={{ color: c.speaker_color }}>
+                              {c.speaker_name} · {c.emotion}
+                            </span>
+                            {statusBadge(c)}
+                          </div>
+                          <p className="text-sm leading-relaxed">{c.display_text}</p>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {wizardStep === 3 && (
+          <div className="max-w-4xl mx-auto space-y-5 overflow-y-auto h-full">
+            <h2 className="text-lg font-bold">3단계: 캐릭터 목소리 고정</h2>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {activeProject.characters.map((ch) => (
+                <div
+                  key={ch.canonical_id}
+                  className="p-4 rounded-2xl bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] space-y-2"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold flex items-center gap-2">
+                      <span
+                        className="w-3 h-3 rounded-full"
+                        style={{ backgroundColor: ch.color_hex }}
+                      />
+                      {ch.display_name}
+                    </span>
+                    <span className="text-xs px-2 py-0.5 rounded-full bg-[var(--color-status-pass)]/15 text-[var(--color-status-pass)]">
+                      {ch.is_locked ? "🔒 고정됨" : "대기"}
+                    </span>
+                  </div>
+                  <p className="text-xs text-[var(--color-text-secondary)]">
+                    {ch.voice_prompt || "기본 캐릭터 보이스 프리셋"}
+                  </p>
+                </div>
+              ))}
+            </div>
+            <div className="flex flex-wrap gap-3">
+              <button
+                onClick={() => handleStartBuild(1)}
+                className="px-4 py-2.5 rounded-xl bg-[var(--color-bg-elevated)] border border-[var(--color-border-strong)] text-sm font-bold"
+              >
+                1챕터만 먼저 제작해보기
+              </button>
+              <button
+                onClick={() => handleStartBuild(null)}
+                className="px-5 py-2.5 rounded-xl bg-[var(--color-accent-500)] text-[#121316] text-sm font-extrabold"
+              >
+                전체 오디오북 제작 시작 →
+              </button>
+            </div>
+          </div>
+        )}
+
+        {wizardStep === 4 && (
+          <div className="max-w-3xl mx-auto space-y-5">
+            <h2 className="text-lg font-bold">4단계: 자동 제작 & AI 자체 검수</h2>
+            <div className="p-5 rounded-2xl bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] space-y-4">
+              <div className="flex items-center justify-between text-sm">
+                <span className="font-semibold">
+                  {buildProgress
+                    ? `진행 중: ${buildProgress.completed} / ${buildProgress.total} 문장 (남은 시간 약 ${buildProgress.etaSec}초)`
+                    : "제작을 시작할 준비가 되었습니다."}
+                </span>
+                <span className="text-xs text-[var(--color-text-secondary)]">
+                  ☀ 절전 방지 · {onAcPower ? "AC 전원" : `배터리 ${batteryPct ?? "?"}% (20% 이하 자동저장)`}
+                </span>
+              </div>
+              <div className="w-full h-3 rounded-full bg-[var(--color-bg-elevated)] overflow-hidden">
+                <div
+                  className="h-full bg-[var(--color-accent-500)] transition-all"
+                  style={{
+                    width: buildProgress
+                      ? `${Math.round((buildProgress.completed / Math.max(1, buildProgress.total)) * 100)}%`
+                      : "0%",
+                  }}
+                />
+              </div>
+              <div className="flex gap-3">
+                {!buildProgress ? (
+                  <button
+                    onClick={() => handleStartBuild(null)}
+                    className="px-5 py-2.5 rounded-xl bg-[var(--color-accent-500)] text-[#121316] font-bold text-sm"
+                  >
+                    ▶ 지금 제작 시작
+                  </button>
+                ) : (
+                  <button
+                    onClick={() => ipc("pause_build_pipeline")}
+                    className="px-4 py-2 rounded-xl bg-[var(--color-status-warn)] text-[#121316] font-bold text-sm flex items-center gap-1"
+                  >
+                    <Pause className="w-4 h-4" /> 안전 일시정지
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {wizardStep === 5 && (
+          <div className="grid grid-cols-12 gap-4 h-full">
+            {/* 좌측 스튜디오 가상 스크롤 편집기 (58%) */}
+            <div className="col-span-7 bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] rounded-2xl p-4 flex flex-col">
+              <div className="flex items-center justify-between pb-3">
+                <h3 className="font-bold text-sm">스튜디오 문장 검수 · A/B 재합성</h3>
+                <button
+                  onClick={() => {
+                    const next = !onlyFlagged;
+                    setOnlyFlagged(next);
+                    reloadChunks(activeChapterIdx, next);
+                  }}
+                  className="px-2.5 py-1 rounded-full text-xs bg-[var(--color-bg-elevated)]"
+                >
+                  {onlyFlagged ? "전체 보기" : "▲ 확인 필요만"}
+                </button>
+              </div>
+              <div ref={listParentRef} className="flex-1 overflow-y-auto space-y-2.5 pr-1">
+                {chunks.map((c) => {
+                  const isEditing = editingChunkId === c.chunk_id;
+                  return (
+                    <div
+                      key={c.chunk_id}
+                      className="p-3.5 rounded-xl bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)] space-y-2"
+                    >
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="font-bold" style={{ color: c.speaker_color }}>
+                          #{c.seq_idx} · {c.speaker_name} · {c.emotion}
+                        </span>
+                        <div className="flex items-center gap-2">
+                          {statusBadge(c)}
+                          <span className="text-[var(--color-text-muted)]">
+                            ⏱ {(c.pause_after_ms / 1000).toFixed(1)}초
+                          </span>
+                        </div>
+                      </div>
+                      <p className="text-sm">{c.display_text}</p>
+                      {isEditing ? (
+                        <div className="space-y-2 pt-2 border-t border-[var(--color-border-subtle)]">
+                          <textarea
+                            rows={2}
+                            value={editTtsText}
+                            onChange={(e) => setEditTtsText(e.target.value)}
+                            className="w-full p-2 rounded-lg bg-[var(--color-bg-surface)] text-xs border border-[var(--color-border-strong)]"
+                          />
+                          <label className="flex items-center gap-1.5 text-xs text-[var(--color-text-secondary)]">
+                            <input
+                              type="checkbox"
+                              checked={editDisplayToo}
+                              onChange={(e) => setEditDisplayToo(e.target.checked)}
+                            />
+                            원문 자막도 같이 수정하기
+                          </label>
+                          <div className="flex gap-2">
+                            <button
+                              onClick={() => handleResynth(c)}
+                              className="px-3 py-1 rounded-lg bg-[var(--color-accent-500)] text-[#121316] text-xs font-bold flex items-center gap-1"
+                            >
+                              <RefreshCw className="w-3 h-3" /> 이 문장만 다시 만들기
+                            </button>
+                            <button
+                              onClick={() => setEditingChunkId(null)}
+                              className="px-3 py-1 rounded-lg bg-[var(--color-bg-surface)] text-xs"
+                            >
+                              취소
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="flex flex-wrap items-center gap-2 pt-1">
+                          {c.wav_path && (
+                            <button
+                              onClick={() =>
+                                setNowPlaying({
+                                  url: toAssetUrl(c.wav_path) ?? "",
+                                  label: `${c.speaker_name} · #${c.seq_idx} (현재)`,
+                                  chunkId: c.chunk_id,
+                                })
+                              }
+                              className="px-2.5 py-1 rounded-lg bg-[var(--color-bg-surface)] text-xs font-semibold flex items-center gap-1"
+                            >
+                              <Play className="w-3 h-3 text-[var(--color-accent-500)]" /> 듣기
+                            </button>
+                          )}
+                          {c.prev_wav_path && (
+                            <>
+                              <button
+                                onClick={() =>
+                                  setNowPlaying({
+                                    url: toAssetUrl(c.prev_wav_path) ?? "",
+                                    label: `${c.speaker_name} · #${c.seq_idx} (수정 전 A)`,
+                                    chunkId: c.chunk_id,
+                                  })
+                                }
+                                className="px-2.5 py-1 rounded-lg bg-[var(--color-bg-surface)] text-xs"
+                              >
+                                ▶ 수정 전(A)
+                              </button>
+                              <button
+                                onClick={async () => {
+                                  await ipc("revert_chunk_to_prev_wav", {
+                                    projectId,
+                                    chunkId: c.chunk_id,
+                                  });
+                                  await reloadChunks();
+                                  showToast("info", "수정 전 음성으로 되돌렸습니다.");
+                                }}
+                                className="px-2 py-1 rounded-lg bg-[var(--color-bg-surface)] text-xs flex items-center gap-1"
+                              >
+                                <RotateCcw className="w-3 h-3" /> 되돌리기
+                              </button>
+                            </>
+                          )}
+                          <button
+                            onClick={() => {
+                              setEditingChunkId(c.chunk_id);
+                              setEditTtsText(c.tts_input_text);
+                              setEditDisplayToo(false);
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-[var(--color-bg-surface)] text-xs"
+                          >
+                            ✏ 발음 수정/재합성
+                          </button>
+                          {c.status !== "Passed" && (
+                            <button
+                              onClick={async () => {
+                                await ipc("approve_chunk", { projectId, chunkId: c.chunk_id });
+                                await reloadChunks();
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-[var(--color-status-pass)]/15 text-[var(--color-status-pass)] text-xs font-semibold flex items-center gap-1"
+                            >
+                              <Check className="w-3 h-3" /> 괜찮음
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* 우측 4종 목적별 저장 패널 (42%) */}
+            <div className="col-span-5 bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] rounded-2xl p-5 flex flex-col justify-between gap-4">
+              <div className="space-y-4">
+                <h3 className="font-bold text-base">오디오북 완성 및 내보내기</h3>
+                <div className="space-y-2">
+                  {(
+                    [
+                      ["M4bAudiobook", "📱 스마트폰 오디오북 (M4B + SRT)", "챕터 이동 · 0-WAV-Read 증분 조립"],
+                      ["Mp3Universal", "🚗 범용 MP3 (자동차/USB)", "어디서나 호환되는 128k MP3"],
+                      ["WavPlusSrt", "🎬 영상 편집용 무손실 (WAV + SRT)", "24kHz 마스터링 WAV + 자막"],
+                      ["OfflineHtmlPackage", "🌐 오프라인 웹 감상 패키지 (HTML ZIP)", "브라우저만으로 카라오케 재생"],
+                    ] as const
+                  ).map(([id, title, desc]) => (
+                    <button
+                      key={id}
+                      onClick={() => setExportMode(id)}
+                      className={`w-full p-3 rounded-xl border text-left transition ${
+                        exportMode === id
+                          ? "bg-[var(--color-accent-soft)] border-[var(--color-accent-500)]"
+                          : "bg-[var(--color-bg-elevated)] border-[var(--color-border-subtle)]"
+                      }`}
+                    >
+                      <div className="font-bold text-sm">{title}</div>
+                      <div className="text-xs text-[var(--color-text-secondary)]">{desc}</div>
+                    </button>
+                  ))}
+                </div>
+
+                <label className="flex items-center gap-2 text-xs text-[var(--color-text-secondary)]">
+                  <input
+                    type="checkbox"
+                    checked={cleanupOrphans}
+                    onChange={(e) => setCleanupOrphans(e.target.checked)}
+                  />
+                  저장 완료 후 사용하지 않는 임시 WAV 자동 정리 (스냅샷 보호)
+                </label>
+              </div>
+
+              <div className="space-y-3">
+                <button
+                  onClick={handleExport}
+                  className="w-full py-3 rounded-xl bg-[var(--color-accent-500)] hover:bg-[var(--color-accent-600)] text-[#121316] font-extrabold text-sm flex items-center justify-center gap-2"
+                >
+                  <Download className="w-4 h-4" /> 오디오북 저장하기
+                </button>
+                {lastExportPath && (
+                  <button
+                    onClick={() => ipc("reveal_in_windows_explorer", { filePath: lastExportPath })}
+                    className="w-full py-2 rounded-xl bg-[var(--color-bg-elevated)] border border-[var(--color-border-strong)] text-xs font-semibold flex items-center justify-center gap-1.5"
+                  >
+                    <FolderSearch className="w-4 h-4 text-[var(--color-accent-500)]" />
+                    파일 탐색기에서 바로 보기
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

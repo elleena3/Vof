@@ -1,0 +1,681 @@
+use crate::types::{
+    ChapterDto, CharacterDto, ChunkStatus, EmotionTag, GlobalVoiceDto, ProjectSummary,
+    StudioChunkDto,
+};
+use anyhow::{anyhow, Context, Result};
+use chrono::Utc;
+use rusqlite::{params, Connection, OptionalExtension};
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::sync::Mutex;
+
+pub const CURRENT_GLOBAL_DB_VERSION: i32 = 1;
+pub const CURRENT_PROJECT_DB_VERSION: i32 = 1;
+
+#[derive(Clone)]
+pub struct DbHandle {
+    pub path: PathBuf,
+    pub conn: Arc<Mutex<Connection>>,
+}
+
+impl DbHandle {
+    pub fn open_global(db_path: &Path) -> Result<Self> {
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = open_with_safe_migration(db_path, CURRENT_GLOBAL_DB_VERSION, migrate_global_db)?;
+        Ok(Self {
+            path: db_path.to_path_buf(),
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    pub fn open_project(db_path: &Path) -> Result<Self> {
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn =
+            open_with_safe_migration(db_path, CURRENT_PROJECT_DB_VERSION, migrate_project_db)?;
+        Ok(Self {
+            path: db_path.to_path_buf(),
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+}
+
+pub fn open_with_safe_migration(
+    db_path: &Path,
+    target_version: i32,
+    migrate_fn: impl FnOnce(&Connection, i32) -> Result<()>,
+) -> Result<Connection> {
+    let existed = db_path.exists();
+    let conn = Connection::open(db_path)
+        .with_context(|| format!("SQLite DB 열기 실패: {}", db_path.display()))?;
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA busy_timeout = 5000;
+         PRAGMA foreign_keys = ON;",
+    )?;
+    let cur_ver: i32 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+    if cur_ver < target_version {
+        if existed && cur_ver > 0 {
+            let bak = db_path.with_extension(format!("sqlite.v{}.bak", cur_ver));
+            let _ = std::fs::copy(db_path, bak);
+        }
+        migrate_fn(&conn, cur_ver)?;
+        conn.execute_batch(&format!("PRAGMA user_version = {};", target_version))?;
+    }
+    Ok(conn)
+}
+
+fn migrate_global_db(conn: &Connection, _from_ver: i32) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS app_settings (
+            key TEXT PRIMARY KEY,
+            value_json TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS projects_index (
+            project_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            author TEXT NOT NULL,
+            book_mode TEXT NOT NULL,
+            workspace_dir TEXT NOT NULL,
+            cover_path TEXT,
+            current_step INTEGER NOT NULL,
+            progress_ratio REAL NOT NULL DEFAULT 0.0,
+            total_duration_ms INTEGER NOT NULL DEFAULT 0,
+            last_output_path TEXT,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS global_voices (
+            voice_id TEXT PRIMARY KEY,
+            display_name TEXT NOT NULL,
+            tags_json TEXT NOT NULL,
+            gender TEXT NOT NULL,
+            age_band TEXT NOT NULL,
+            voice_prompt TEXT NOT NULL,
+            anchor_wav_path TEXT NOT NULL,
+            anchor_transcript TEXT NOT NULL,
+            anchor_embedding BLOB NOT NULL,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS installed_models (
+            model_id TEXT PRIMARY KEY,
+            is_custom INTEGER NOT NULL DEFAULT 0,
+            role TEXT NOT NULL,
+            backend TEXT NOT NULL,
+            local_root_dir TEXT NOT NULL,
+            total_size_bytes INTEGER NOT NULL,
+            verified_sha256 INTEGER NOT NULL DEFAULT 1,
+            custom_endpoint_url TEXT,
+            installed_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS benchmark_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            hardware_fingerprint TEXT NOT NULL,
+            compute_device TEXT NOT NULL,
+            stage TEXT NOT NULL,
+            model_id TEXT NOT NULL,
+            dataset_kind TEXT NOT NULL,
+            raw_rtf REAL,
+            effective_rtf REAL,
+            avg_retries REAL,
+            tokens_per_sec REAL,
+            peak_ram_mb REAL NOT NULL,
+            swap_pressure_events INTEGER NOT NULL,
+            cer_score REAL,
+            speaker_sim_score REAL,
+            json_pass_rate REAL,
+            user_blind_votes INTEGER NOT NULL DEFAULT 0,
+            measured_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS night_queue (
+            queue_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id TEXT NOT NULL,
+            status TEXT NOT NULL,
+            post_action TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS experiment_presets (
+            preset_id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            config_json TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );",
+    )?;
+    Ok(())
+}
+
+fn migrate_project_db(conn: &Connection, _from_ver: i32) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS project_meta (
+            key TEXT PRIMARY KEY,
+            value_json TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS chapters (
+            chapter_idx INTEGER PRIMARY KEY,
+            title TEXT NOT NULL,
+            is_included INTEGER NOT NULL DEFAULT 1,
+            source_filename TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS characters (
+            canonical_id TEXT PRIMARY KEY,
+            display_name TEXT NOT NULL,
+            aliases_json TEXT NOT NULL,
+            role_type TEXT NOT NULL,
+            gender TEXT NOT NULL,
+            age_band TEXT NOT NULL,
+            color_hex TEXT NOT NULL,
+            voice_prompt TEXT NOT NULL,
+            anchor_wav_path TEXT NOT NULL,
+            anchor_transcript TEXT NOT NULL,
+            anchor_embedding BLOB,
+            intense_anchor_path TEXT,
+            soft_anchor_path TEXT,
+            preset_fallback TEXT,
+            fixed_seed INTEGER NOT NULL,
+            is_locked INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS character_merge_history (
+            merge_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            target_id TEXT NOT NULL,
+            merged_character_json TEXT NOT NULL,
+            affected_chunk_ids_json TEXT NOT NULL,
+            merged_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS pronunciation_dict (
+            source_term TEXT PRIMARY KEY,
+            spoken_form TEXT NOT NULL,
+            is_regex INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS chunks (
+            chunk_id TEXT PRIMARY KEY,
+            chapter_idx INTEGER NOT NULL,
+            seq_idx INTEGER NOT NULL,
+            lang TEXT NOT NULL,
+            speaker_id TEXT NOT NULL,
+            speaker_confidence REAL NOT NULL,
+            emotion TEXT NOT NULL,
+            is_monologue INTEGER NOT NULL DEFAULT 0,
+            continuation INTEGER NOT NULL DEFAULT 0,
+            speed_rate REAL NOT NULL DEFAULT 1.0,
+            pause_after_ms INTEGER NOT NULL DEFAULT 300,
+            display_text TEXT NOT NULL,
+            tts_input_text TEXT NOT NULL,
+            verify_ref_text TEXT NOT NULL,
+            content_hash TEXT NOT NULL,
+            status TEXT NOT NULL,
+            retry_count INTEGER NOT NULL DEFAULT 0,
+            last_cer REAL,
+            last_speaker_sim REAL,
+            last_reason TEXT,
+            wav_path TEXT,
+            prev_wav_path TEXT,
+            actual_duration_ms INTEGER,
+            word_timestamps_json TEXT,
+            FOREIGN KEY(chapter_idx) REFERENCES chapters(chapter_idx),
+            FOREIGN KEY(speaker_id) REFERENCES characters(canonical_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_chunks_chapter_seq ON chunks(chapter_idx, seq_idx);
+        CREATE INDEX IF NOT EXISTS idx_chunks_status ON chunks(status);
+
+        CREATE TABLE IF NOT EXISTS chapter_cache (
+            chapter_idx INTEGER PRIMARY KEY,
+            chapter_title TEXT NOT NULL,
+            aggregate_hash TEXT NOT NULL,
+            m4a_path TEXT NOT NULL,
+            duration_ms INTEGER NOT NULL,
+            cues_json TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS edit_snapshots (
+            snapshot_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            label TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            referenced_wavs_json TEXT NOT NULL DEFAULT '[]',
+            created_at TEXT NOT NULL
+        );",
+    )?;
+    Ok(())
+}
+
+pub fn content_hash_str(text: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(text.as_bytes());
+    hex::encode(h.finalize())[..16].to_string()
+}
+
+pub fn check_db_integrity(conn: &Connection) -> Result<bool> {
+    let res: String = conn.query_row("PRAGMA integrity_check;", [], |r| r.get(0))?;
+    Ok(res.eq_ignore_ascii_case("ok"))
+}
+
+// --- Global DB helpers ---
+
+pub fn get_setting(conn: &Connection, key: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT value_json FROM app_settings WHERE key = ?1",
+            params![key],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+pub fn set_setting(conn: &Connection, key: &str, value_json: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO app_settings (key, value_json) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+        params![key, value_json],
+    )?;
+    Ok(())
+}
+
+pub fn upsert_project_index(conn: &Connection, summary: &ProjectSummary) -> Result<()> {
+    conn.execute(
+        "INSERT INTO projects_index (
+            project_id, title, author, book_mode, workspace_dir, cover_path,
+            current_step, progress_ratio, total_duration_ms, last_output_path, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+         ON CONFLICT(project_id) DO UPDATE SET
+            title = excluded.title,
+            author = excluded.author,
+            book_mode = excluded.book_mode,
+            workspace_dir = excluded.workspace_dir,
+            cover_path = excluded.cover_path,
+            current_step = excluded.current_step,
+            progress_ratio = excluded.progress_ratio,
+            total_duration_ms = excluded.total_duration_ms,
+            last_output_path = excluded.last_output_path,
+            updated_at = excluded.updated_at",
+        params![
+            summary.project_id,
+            summary.title,
+            summary.author,
+            summary.book_mode,
+            summary.workspace_dir,
+            summary.cover_path,
+            summary.current_step,
+            summary.progress_ratio,
+            summary.total_duration_ms,
+            summary.last_output_path,
+            summary.updated_at,
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn list_projects_index(conn: &Connection) -> Result<Vec<ProjectSummary>> {
+    let mut stmt = conn.prepare(
+        "SELECT project_id, title, author, book_mode, workspace_dir, cover_path,
+                current_step, progress_ratio, total_duration_ms, last_output_path, updated_at
+         FROM projects_index ORDER BY updated_at DESC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(ProjectSummary {
+            project_id: r.get(0)?,
+            title: r.get(1)?,
+            author: r.get(2)?,
+            book_mode: r.get(3)?,
+            workspace_dir: r.get(4)?,
+            cover_path: r.get(5)?,
+            current_step: r.get(6)?,
+            progress_ratio: r.get(7)?,
+            total_duration_ms: r.get(8)?,
+            last_output_path: r.get(9)?,
+            updated_at: r.get(10)?,
+        })
+    })?;
+    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+}
+
+pub fn list_global_voices(conn: &Connection) -> Result<Vec<GlobalVoiceDto>> {
+    let mut stmt = conn.prepare(
+        "SELECT voice_id, display_name, tags_json, gender, age_band, voice_prompt,
+                anchor_wav_path, anchor_transcript, created_at
+         FROM global_voices ORDER BY created_at DESC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        let tags_json: String = r.get(2)?;
+        let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+        Ok(GlobalVoiceDto {
+            voice_id: r.get(0)?,
+            display_name: r.get(1)?,
+            tags,
+            gender: r.get(3)?,
+            age_band: r.get(4)?,
+            voice_prompt: r.get(5)?,
+            anchor_wav_path: r.get(6)?,
+            anchor_transcript: r.get(7)?,
+            created_at: r.get(8)?,
+        })
+    })?;
+    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+}
+
+// --- Project DB helpers ---
+
+pub fn list_chapters(conn: &Connection) -> Result<Vec<ChapterDto>> {
+    let mut stmt = conn.prepare(
+        "SELECT c.chapter_idx, c.title, c.is_included, c.source_filename,
+                (SELECT COUNT(*) FROM chunks k WHERE k.chapter_idx = c.chapter_idx)
+         FROM chapters c ORDER BY c.chapter_idx ASC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(ChapterDto {
+            chapter_idx: r.get(0)?,
+            title: r.get(1)?,
+            is_included: r.get::<_, i32>(2)? != 0,
+            source_filename: r.get(3)?,
+            chunk_count: r.get(4)?,
+        })
+    })?;
+    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+}
+
+pub fn list_characters(conn: &Connection) -> Result<Vec<CharacterDto>> {
+    let mut stmt = conn.prepare(
+        "SELECT c.canonical_id, c.display_name, c.aliases_json, c.role_type, c.gender, c.age_band,
+                c.color_hex, c.voice_prompt, c.anchor_wav_path, c.anchor_transcript,
+                c.intense_anchor_path, c.soft_anchor_path, c.preset_fallback, c.fixed_seed, c.is_locked,
+                (SELECT COUNT(*) FROM chunks k WHERE k.speaker_id = c.canonical_id)
+         FROM characters c ORDER BY
+            CASE c.role_type WHEN 'Narrator' THEN 0 WHEN 'Main' THEN 1 WHEN 'Supporting' THEN 2 WHEN 'SystemVoice' THEN 3 ELSE 4 END,
+            (SELECT COUNT(*) FROM chunks k WHERE k.speaker_id = c.canonical_id) DESC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        let aliases_json: String = r.get(2)?;
+        let aliases: Vec<String> = serde_json::from_str(&aliases_json).unwrap_or_default();
+        Ok(CharacterDto {
+            canonical_id: r.get(0)?,
+            display_name: r.get(1)?,
+            aliases,
+            role_type: r.get(3)?,
+            gender: r.get(4)?,
+            age_band: r.get(5)?,
+            color_hex: r.get(6)?,
+            voice_prompt: r.get(7)?,
+            anchor_wav_path: r.get(8)?,
+            anchor_transcript: r.get(9)?,
+            intense_anchor_path: r.get(10)?,
+            soft_anchor_path: r.get(11)?,
+            preset_fallback: r.get(12)?,
+            fixed_seed: r.get(13)?,
+            is_locked: r.get::<_, i32>(14)? != 0,
+            line_count: r.get(15)?,
+        })
+    })?;
+    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+}
+
+pub fn get_chapter_chunks(
+    conn: &Connection,
+    chapter_idx: i32,
+    only_flagged: bool,
+) -> Result<Vec<StudioChunkDto>> {
+    let sql = if only_flagged {
+        "SELECT k.chunk_id, k.chapter_idx, k.seq_idx, k.lang, k.speaker_id,
+                c.display_name, c.color_hex, k.speaker_confidence, k.emotion,
+                k.is_monologue, k.speed_rate, k.pause_after_ms, k.display_text,
+                k.tts_input_text, k.verify_ref_text, k.status, k.last_cer,
+                k.last_speaker_sim, k.last_reason, k.wav_path, k.prev_wav_path,
+                k.actual_duration_ms
+         FROM chunks k JOIN characters c ON k.speaker_id = c.canonical_id
+         WHERE k.chapter_idx = ?1 AND k.status IN ('AmbiguousSpeaker', 'Warning', 'NeedsManualFix', 'RetryScheduled')
+         ORDER BY k.seq_idx ASC"
+    } else {
+        "SELECT k.chunk_id, k.chapter_idx, k.seq_idx, k.lang, k.speaker_id,
+                c.display_name, c.color_hex, k.speaker_confidence, k.emotion,
+                k.is_monologue, k.speed_rate, k.pause_after_ms, k.display_text,
+                k.tts_input_text, k.verify_ref_text, k.status, k.last_cer,
+                k.last_speaker_sim, k.last_reason, k.wav_path, k.prev_wav_path,
+                k.actual_duration_ms
+         FROM chunks k JOIN characters c ON k.speaker_id = c.canonical_id
+         WHERE k.chapter_idx = ?1
+         ORDER BY k.seq_idx ASC"
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map(params![chapter_idx], |r| {
+        let emotion_s: String = r.get(8)?;
+        let status_s: String = r.get(15)?;
+        Ok(StudioChunkDto {
+            chunk_id: r.get(0)?,
+            chapter_idx: r.get(1)?,
+            seq_idx: r.get(2)?,
+            lang: r.get(3)?,
+            speaker_id: r.get(4)?,
+            speaker_name: r.get(5)?,
+            speaker_color: r.get(6)?,
+            speaker_confidence: r.get(7)?,
+            emotion: EmotionTag::from_str_lossy(&emotion_s),
+            is_monologue: r.get::<_, i32>(9)? != 0,
+            speed_rate: r.get(10)?,
+            pause_after_ms: r.get(11)?,
+            display_text: r.get(12)?,
+            tts_input_text: r.get(13)?,
+            verify_ref_text: r.get(14)?,
+            status: ChunkStatus::from_str_lossy(&status_s),
+            last_cer: r.get(16)?,
+            last_speaker_sim: r.get(17)?,
+            last_reason: r.get(18)?,
+            wav_path: r.get(19)?,
+            prev_wav_path: r.get(20)?,
+            actual_duration_ms: r.get(21)?,
+        })
+    })?;
+    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+}
+
+/// 1클릭 인물 병합 + Undo 이력 기록
+pub fn merge_characters_tx(
+    conn: &mut Connection,
+    target_id: &str,
+    source_id: &str,
+) -> Result<usize> {
+    if target_id == source_id {
+        return Ok(0);
+    }
+    let tx = conn.transaction()?;
+
+    let source_char: CharacterDto = tx
+        .query_row(
+            "SELECT canonical_id, display_name, aliases_json, role_type, gender, age_band,
+                    color_hex, voice_prompt, anchor_wav_path, anchor_transcript,
+                    intense_anchor_path, soft_anchor_path, preset_fallback, fixed_seed, is_locked
+             FROM characters WHERE canonical_id = ?1",
+            params![source_id],
+            |r| {
+                let aliases_json: String = r.get(2)?;
+                Ok(CharacterDto {
+                    canonical_id: r.get(0)?,
+                    display_name: r.get(1)?,
+                    aliases: serde_json::from_str(&aliases_json).unwrap_or_default(),
+                    role_type: r.get(3)?,
+                    gender: r.get(4)?,
+                    age_band: r.get(5)?,
+                    color_hex: r.get(6)?,
+                    voice_prompt: r.get(7)?,
+                    anchor_wav_path: r.get(8)?,
+                    anchor_transcript: r.get(9)?,
+                    intense_anchor_path: r.get(10)?,
+                    soft_anchor_path: r.get(11)?,
+                    preset_fallback: r.get(12)?,
+                    fixed_seed: r.get(13)?,
+                    is_locked: r.get::<_, i32>(14)? != 0,
+                    line_count: 0,
+                })
+            },
+        )
+        .with_context(|| format!("병합 대상 인물 '{}' 없음", source_id))?;
+
+    let mut stmt = tx.prepare("SELECT chunk_id FROM chunks WHERE speaker_id = ?1")?;
+    let affected_ids: Vec<String> = stmt
+        .query_map(params![source_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+
+    let updated = tx.execute(
+        "UPDATE chunks SET speaker_id = ?1 WHERE speaker_id = ?2",
+        params![target_id, source_id],
+    )?;
+
+    // Merge aliases into target
+    let target_aliases_json: String = tx.query_row(
+        "SELECT aliases_json FROM characters WHERE canonical_id = ?1",
+        params![target_id],
+        |r| r.get(0),
+    )?;
+    let mut target_aliases: Vec<String> =
+        serde_json::from_str(&target_aliases_json).unwrap_or_default();
+    if !target_aliases.contains(&source_char.display_name) {
+        target_aliases.push(source_char.display_name.clone());
+    }
+    for a in &source_char.aliases {
+        if !target_aliases.contains(a) {
+            target_aliases.push(a.clone());
+        }
+    }
+    tx.execute(
+        "UPDATE characters SET aliases_json = ?1 WHERE canonical_id = ?2",
+        params![serde_json::to_string(&target_aliases)?, target_id],
+    )?;
+
+    tx.execute(
+        "INSERT INTO character_merge_history (target_id, merged_character_json, affected_chunk_ids_json, merged_at)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            target_id,
+            serde_json::to_string(&source_char)?,
+            serde_json::to_string(&affected_ids)?,
+            Utc::now().to_rfc3339()
+        ],
+    )?;
+
+    tx.execute(
+        "DELETE FROM characters WHERE canonical_id = ?1",
+        params![source_id],
+    )?;
+
+    tx.commit()?;
+    Ok(updated)
+}
+
+/// 직전 인물 병합 1클릭 취소
+pub fn undo_last_character_merge_tx(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction()?;
+    let row: Option<(i64, String, String)> = tx
+        .query_row(
+            "SELECT merge_id, merged_character_json, affected_chunk_ids_json
+             FROM character_merge_history ORDER BY merge_id DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+
+    let (merge_id, char_json, chunk_ids_json) =
+        row.ok_or_else(|| anyhow!("되돌릴 인물 병합 이력이 없습니다."))?;
+    let c: CharacterDto = serde_json::from_str(&char_json)?;
+    let chunk_ids: Vec<String> = serde_json::from_str(&chunk_ids_json)?;
+
+    tx.execute(
+        "INSERT INTO characters (
+            canonical_id, display_name, aliases_json, role_type, gender, age_band,
+            color_hex, voice_prompt, anchor_wav_path, anchor_transcript,
+            intense_anchor_path, soft_anchor_path, preset_fallback, fixed_seed, is_locked
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+        params![
+            c.canonical_id,
+            c.display_name,
+            serde_json::to_string(&c.aliases)?,
+            c.role_type,
+            c.gender,
+            c.age_band,
+            c.color_hex,
+            c.voice_prompt,
+            c.anchor_wav_path,
+            c.anchor_transcript,
+            c.intense_anchor_path,
+            c.soft_anchor_path,
+            c.preset_fallback,
+            c.fixed_seed,
+            if c.is_locked { 1 } else { 0 },
+        ],
+    )?;
+
+    for cid in chunk_ids {
+        tx.execute(
+            "UPDATE chunks SET speaker_id = ?1 WHERE chunk_id = ?2",
+            params![c.canonical_id, cid],
+        )?;
+    }
+
+    tx.execute(
+        "DELETE FROM character_merge_history WHERE merge_id = ?1",
+        params![merge_id],
+    )?;
+
+    tx.commit()?;
+    Ok(())
+}
+
+/// 30초 체험 동화 내장 프로젝트 시더
+pub fn seed_demo_fairy_tale(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute(
+        "INSERT OR REPLACE INTO chapters (chapter_idx, title, is_included, source_filename)
+         VALUES (1, '1장. 별빛 시계탑의 작은 여우', 1, 'demo_fairy_tale.txt')",
+        [],
+    )?;
+
+    let chars = [
+        ("narrator", "해설자", "Narrator", "Neutral", "Adult", "#94A3B8", "차분하고 따뜻한 동화 해설자 목소리", 101),
+        ("fox", "아기 여우 루미", "Main", "Female", "Child", "#60A5FA", "밝고 호기심 가득한 어린 여우 목소리", 202),
+        ("owl", "시계공 부엉이", "Main", "Male", "Elder", "#F59E0B", "깊고 온화한 할아버지 부엉이 목소리", 303),
+    ];
+    for (id, name, role, gender, age, color, prompt, seed) in chars {
+        tx.execute(
+            "INSERT OR REPLACE INTO characters (
+                canonical_id, display_name, aliases_json, role_type, gender, age_band,
+                color_hex, voice_prompt, anchor_wav_path, anchor_transcript, fixed_seed, is_locked
+             ) VALUES (?1, ?2, '[]', ?3, ?4, ?5, ?6, ?7, '', '', ?8, 1)",
+            params![id, name, role, gender, age, color, prompt, seed],
+        )?;
+    }
+
+    let lines = [
+        ("narrator", "Neutral", 0, 350, "깊은 밤, 언덕 위 별빛 시계탑에서 은은한 종소리가 울려 퍼졌습니다."),
+        ("fox", "Joyful", 0, 300, "\"할아버지! 오늘 밤에는 정말로 별이 내려오는 소리를 들을 수 있나요?\""),
+        ("owl", "Soft", 0, 400, "\"허허, 귀를 가만히 기울여 보렴. 마음속 시계가 고요해지면 별빛도 노래를 부른단다.\""),
+        ("narrator", "Soft", 0, 350, "아기 여우 루미가 숨을 고르자, 창문 너머로 반짝이는 은하수가 부드럽게 속삭였습니다."),
+        ("fox", "Intense", 0, 500, "\"와, 정말이에요! 꼭 음악처럼 반짝거려요!\""),
+    ];
+
+    for (idx, (spk, emo, mono, pause_ms, text)) in lines.iter().enumerate() {
+        let cid = format!("ch1_seq{:04}", idx + 1);
+        let hash = content_hash_str(text);
+        tx.execute(
+            "INSERT OR REPLACE INTO chunks (
+                chunk_id, chapter_idx, seq_idx, lang, speaker_id, speaker_confidence,
+                emotion, is_monologue, continuation, speed_rate, pause_after_ms,
+                display_text, tts_input_text, verify_ref_text, content_hash, status
+             ) VALUES (?1, 1, ?2, 'ko', ?3, 0.99, ?4, ?5, 0, 1.0, ?6, ?7, ?7, ?7, ?8, 'Pending')",
+            params![cid, (idx + 1) as i32, spk, emo, mono, pause_ms, text, hash],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}

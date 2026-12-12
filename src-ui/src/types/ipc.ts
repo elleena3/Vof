@@ -1,0 +1,228 @@
+export type HardwareTier = "TierS" | "TierA" | "TierB" | "TierC" | "TierD";
+export type ComputeDevicePolicy = "Auto" | "CpuOnly" | "Vulkan" | "Cuda";
+export type ActiveComputeDevice = "Cpu" | "Vulkan" | "Cuda" | "DirectMl";
+export type PipelineMode = "StrictExclusive" | "SplitPipeline";
+export type CpuNoiseMode = "Quiet" | "Balanced" | "Max";
+export type MathVerbosity = "Precision" | "Natural" | "Summary";
+export type EmotionTag = "Neutral" | "Soft" | "Intense" | "Joyful" | "Tense";
+export type ChunkStatus =
+  | "Pending"
+  | "AmbiguousSpeaker"
+  | "Synthesized"
+  | "Passed"
+  | "Warning"
+  | "RetryScheduled"
+  | "NeedsManualFix";
+export type ModelRole = "LlmAnalysis" | "TtsAnchor" | "TtsMain" | "AsrVerifier" | "SpeakerGuard";
+export type CompatibilityLevel = "Optimal" | "Caution" | "Incompatible";
+export type ExportMode = "M4bAudiobook" | "Mp3Universal" | "WavPlusSrt" | "OfflineHtmlPackage";
+
+export interface GpuInfo {
+  vendor: "Nvidia" | "Amd" | "Intel" | "Other" | "None";
+  name: string | null;
+  vram_gb: number;
+  supports_cuda: boolean;
+  supports_vulkan: boolean;
+}
+
+export interface DriveInfo {
+  mount: string;
+  free_gb: number;
+  is_ssd: boolean;
+  recommended: boolean;
+}
+
+export interface SystemProfile {
+  tier: HardwareTier;
+  tier_label: string;
+  physical_cores: number;
+  safe_inference_threads: number;
+  has_avx2: boolean;
+  has_avx512: boolean;
+  avx2_warning: boolean;
+  total_ram_gb: number;
+  available_ram_gb: number;
+  ram_bandwidth_gbps: number;
+  is_nvme: boolean;
+  nvme_iops: number;
+  gpu: GpuInfo;
+  recommended_policy: ComputeDevicePolicy;
+  active_device: ActiveComputeDevice;
+  pipeline_mode: PipelineMode;
+  gpu_accel_pack_available: boolean;
+  recommended_models: { llm_id: string; tts_id: string; asr_id: string | null };
+  drives: DriveInfo[];
+  recommended_data_root: string;
+  hardware_fingerprint: string;
+}
+
+export interface AppUpdateInfo {
+  status: "UpToDate" | "UpdateAvailable" | "Offline" | "LocalBuildUnconfigured" | "Error";
+  current_version: string;
+  latest_version: string | null;
+  release_notes: string | null;
+  published_at: string | null;
+  pending_after_job: boolean;
+}
+
+export interface ModelCatalogItem {
+  model_id: string;
+  display_name: string;
+  role: ModelRole;
+  backend: string;
+  supported_devices: string[];
+  is_new: boolean;
+  is_custom: boolean;
+  download_size_gb: number;
+  min_available_ram_gb: number;
+  requires_nvme: boolean;
+  supported_langs: string[];
+  scores: { speed: number; quality: number; ram_burden: number };
+  tags: string[];
+  short_guide: string;
+  demo_audio_url: string | null;
+  compatibility: CompatibilityLevel;
+  incompat_reason: string | null;
+  install_state:
+    | { kind: "NotInstalled" }
+    | { kind: "Downloading"; downloaded_bytes: number; total_bytes: number; speed_mbps: number; paused: boolean }
+    | { kind: "VerifyingSha256" }
+    | { kind: "Installed"; local_path: string; is_default: boolean };
+}
+
+export interface ProjectSummary {
+  project_id: string;
+  title: string;
+  author: string;
+  book_mode: string;
+  workspace_dir: string;
+  cover_path: string | null;
+  current_step: number;
+  progress_ratio: number;
+  total_duration_ms: number;
+  last_output_path: string | null;
+  updated_at: string;
+}
+
+export interface ChapterDto {
+  chapter_idx: number;
+  title: string;
+  is_included: boolean;
+  source_filename: string | null;
+  chunk_count: number;
+}
+
+export interface CharacterDto {
+  canonical_id: string;
+  display_name: string;
+  aliases: string[];
+  role_type: string;
+  gender: string;
+  age_band: string;
+  color_hex: string;
+  voice_prompt: string;
+  anchor_wav_path: string;
+  anchor_transcript: string;
+  intense_anchor_path: string | null;
+  soft_anchor_path: string | null;
+  preset_fallback: string | null;
+  fixed_seed: number;
+  is_locked: boolean;
+  line_count: number;
+}
+
+export interface ProjectDetailsDto {
+  summary: ProjectSummary;
+  chapters: ChapterDto[];
+  characters: CharacterDto[];
+}
+
+export interface StudioChunkDto {
+  chunk_id: string;
+  chapter_idx: number;
+  seq_idx: number;
+  lang: string;
+  speaker_id: string;
+  speaker_name: string;
+  speaker_color: string;
+  speaker_confidence: number;
+  emotion: EmotionTag;
+  is_monologue: boolean;
+  speed_rate: number;
+  pause_after_ms: number;
+  display_text: string;
+  tts_input_text: string;
+  verify_ref_text: string;
+  status: ChunkStatus;
+  last_cer: number | null;
+  last_speaker_sim: number | null;
+  last_reason: string | null;
+  wav_path: string | null;
+  prev_wav_path: string | null;
+  actual_duration_ms: number | null;
+}
+
+export interface GlobalVoiceDto {
+  voice_id: string;
+  display_name: string;
+  tags: string[];
+  gender: string;
+  age_band: string;
+  voice_prompt: string;
+  anchor_wav_path: string;
+  anchor_transcript: string;
+  created_at: string;
+}
+
+export interface DoctorCheck {
+  id: string;
+  title: string;
+  status: "Pass" | "Warn" | "Fail";
+  summary: string;
+  action_code: string | null;
+}
+
+export interface DoctorReport {
+  checks: DoctorCheck[];
+  models_bytes: number;
+  temp_wav_bytes: number;
+  output_bytes: number;
+  data_root_dir: string;
+}
+
+export interface BenchModelResult {
+  model_id: string;
+  display_name: string;
+  compute_device: string;
+  raw_rtf: number;
+  avg_retries: number;
+  effective_rtf: number;
+  first_pass_rate: number;
+  cer_score: number;
+  speaker_sim_score: number;
+  peak_ram_mb: number;
+  swap_pressure_events: number;
+  est_10h_book_minutes: number;
+}
+
+export interface BenchReport {
+  report_id: string;
+  stage: string;
+  dataset_kind: string;
+  measured_at: string;
+  entries: BenchModelResult[];
+}
+
+export type AppEvent =
+  | { kind: "SystemHeartbeat"; available_ram_gb: number; battery_pct: number | null; on_ac: boolean }
+  | { kind: "UpdateAvailable"; info: AppUpdateInfo }
+  | { kind: "UpdateDownloadProgress"; downloaded_bytes: number; total_bytes: number }
+  | { kind: "ModelDownloadProgress"; model_id: string; downloaded_bytes: number; total_bytes: number; speed_mbps: number; stage: string }
+  | { kind: "LlmPrefillHeartbeat"; chapter_idx: number; elapsed_sec: number; phase: string }
+  | { kind: "StageSwitched"; stage: string; model_id: string }
+  | { kind: "ComputeFallbackToCpu"; stage: string; reason: string }
+  | { kind: "ChunkProgress"; completed: number; total: number; current_chunk_id: string; eta_sec: number }
+  | { kind: "ChunkVerified"; chunk_id: string; status: ChunkStatus; cer: number | null; speaker_sim: number | null; reason: string | null }
+  | { kind: "BatteryAutoPaused"; battery_pct: number }
+  | { kind: "ChapterCached"; chapter_idx: number; reused: boolean }
+  | { kind: "ExportFinished"; output_path: string };

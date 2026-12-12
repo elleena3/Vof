@@ -1,0 +1,36 @@
+[package]
+name = "voxforge-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2.8", features = [] }
+
+[dependencies]
+ab-core = { path = "../crates/ab-core" }
+ab-profiler = { path = "../crates/ab-profiler" }
+ab-downloader = { path = "../crates/ab-downloader" }
+ab-math = { path = "../crates/ab-math" }
+ab-parser = { path = "../crates/ab-parser" }
+ab-tts = { path = "../crates/ab-tts" }
+ab-verifier = { path = "../crates/ab-verifier" }
+ab-audio = { path = "../crates/ab-audio" }
+ab-bench = { path = "../crates/ab-bench" }
+
+anyhow.workspace = true
+chrono.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sysinfo.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+tauri = { version = "2.13", features = ["protocol-asset"] }
+tauri-plugin-dialog = "2.9"
+tauri-plugin-single-instance = "2.5"
+tauri-plugin-updater = "2.14"

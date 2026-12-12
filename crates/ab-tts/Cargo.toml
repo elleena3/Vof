@@ -1,0 +1,17 @@
+[package]
+name = "ab-tts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ab-core = { path = "../ab-core" }
+anyhow.workspace = true
+async-trait.workspace = true
+hound.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
