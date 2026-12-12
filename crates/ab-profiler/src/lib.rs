@@ -132,7 +132,7 @@ pub fn probe_direct_io_nvme(test_dir: &Path) -> (bool, u64) {
 fn probe_4k_random_reads(path: &Path, file_size: usize) -> u64 {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
-    use std::ptr::null_mut;
+    use std::ptr::{null, null_mut};
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, ReadFile, SetFilePointerEx, FILE_BEGIN, FILE_FLAG_NO_BUFFERING,
@@ -149,7 +149,7 @@ fn probe_4k_random_reads(path: &Path, file_size: usize) -> u64 {
             wide.as_ptr(),
             FILE_GENERIC_READ,
             FILE_SHARE_READ,
-            null_mut(),
+            null(),
             OPEN_EXISTING,
             FILE_FLAG_NO_BUFFERING,
             null_mut(),
@@ -231,7 +231,8 @@ pub fn detect_gpu() -> GpuInfo {
 fn dll_loadable_windows(name: &str) -> bool {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::System::LibraryLoader::{FreeLibrary, LoadLibraryW};
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
     let wide: Vec<u16> = OsStr::new(name)
         .encode_wide()
         .chain(std::iter::once(0))
