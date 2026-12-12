@@ -376,7 +376,7 @@ export function SettingsPage() {
       <section className="p-5 rounded-2xl bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <div className="font-bold">VoxForge-RS v{updateInfo?.current_version ?? "0.3.0"}</div>
+            <div className="font-bold">VoxForge-RS v{updateInfo?.current_version ?? "0.3.1"}</div>
             <div className="text-xs text-[var(--color-text-secondary)]">
               {updateInfo?.release_notes ?? "GitHub Releases 기반 자동/수동 업데이트를 지원합니다."}
             </div>

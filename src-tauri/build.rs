@@ -1,4 +1,5 @@
 fn main() {
+    println!("cargo:rerun-if-changed=app.manifest");
     #[cfg(windows)]
     {
         let windows = tauri_build::WindowsAttributes::new()
