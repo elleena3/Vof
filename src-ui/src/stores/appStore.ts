@@ -22,6 +22,13 @@ export type NavTab =
 
 export type FontScaleMode = "normal" | "large" | "xlarge";
 
+export interface DownloadLiveProgress {
+  downloadedBytes: number;
+  totalBytes: number;
+  speedMbps: number;
+  stage: string;
+}
+
 interface AppStore {
   tab: NavTab;
   wizardStep: 1 | 2 | 3 | 4 | 5;
@@ -40,6 +47,8 @@ interface AppStore {
   activeChapterIdx: number;
   chunks: StudioChunkDto[];
   models: ModelCatalogItem[];
+  downloadProgress: Record<string, DownloadLiveProgress>;
+  activeStageNotice: string | null;
   buildProgress: { completed: number; total: number; currentId: string; etaSec: number } | null;
   nowPlaying: { url: string; label: string; chunkId?: string } | null;
   karaokeOpen: boolean;
@@ -60,10 +69,13 @@ interface AppStore {
   setActiveChapterIdx: (idx: number) => void;
   setChunks: (list: StudioChunkDto[]) => void;
   setModels: (list: ModelCatalogItem[]) => void;
+  setDownloadProgress: (modelId: string, prog: DownloadLiveProgress | null) => void;
+  setActiveStageNotice: (msg: string | null) => void;
   setBuildProgress: (p: AppStore["buildProgress"]) => void;
   setNowPlaying: (p: AppStore["nowPlaying"]) => void;
   setKaraokeOpen: (open: boolean) => void;
   showToast: (kind: "info" | "warn" | "error" | "pass", message: string) => void;
+  clearToast: () => void;
 }
 
 export const useAppStore = create<AppStore>((set) => ({
@@ -84,6 +96,8 @@ export const useAppStore = create<AppStore>((set) => ({
   activeChapterIdx: 1,
   chunks: [],
   models: [],
+  downloadProgress: {},
+  activeStageNotice: null,
   buildProgress: null,
   nowPlaying: null,
   karaokeOpen: false,
@@ -118,8 +132,20 @@ export const useAppStore = create<AppStore>((set) => ({
   setActiveChapterIdx: (activeChapterIdx) => set({ activeChapterIdx }),
   setChunks: (chunks) => set({ chunks }),
   setModels: (models) => set({ models }),
+  setDownloadProgress: (modelId, prog) =>
+    set((s) => {
+      const next = { ...s.downloadProgress };
+      if (!prog) {
+        delete next[modelId];
+      } else {
+        next[modelId] = prog;
+      }
+      return { downloadProgress: next };
+    }),
+  setActiveStageNotice: (activeStageNotice) => set({ activeStageNotice }),
   setBuildProgress: (buildProgress) => set({ buildProgress }),
   setNowPlaying: (nowPlaying) => set({ nowPlaying }),
   setKaraokeOpen: (karaokeOpen) => set({ karaokeOpen }),
   showToast: (kind, message) => set({ toast: { kind, message } }),
+  clearToast: () => set({ toast: null }),
 }));

@@ -1,15 +1,22 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Play, Pause, Subtitles, X } from "lucide-react";
 import { useAppStore } from "../stores/appStore";
+import { toAssetUrl } from "../lib/tauri";
 
 export function MiniPlayer() {
   const { nowPlaying, karaokeOpen, setKaraokeOpen, chunks, setNowPlaying } = useAppStore();
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const [isPlaying, setIsPlaying] = useState(false);
 
   useEffect(() => {
     if (nowPlaying?.url && audioRef.current) {
       audioRef.current.src = nowPlaying.url;
-      audioRef.current.play().catch(() => {});
+      audioRef.current
+        .play()
+        .then(() => setIsPlaying(true))
+        .catch(() => setIsPlaying(false));
+    } else {
+      setIsPlaying(false);
     }
   }, [nowPlaying]);
 
@@ -21,7 +28,7 @@ export function MiniPlayer() {
             <div>
               <h2 className="text-lg font-bold">🎬 카라오케 자막 감상 모드</h2>
               <p className="text-xs text-[var(--color-text-secondary)]">
-                문장 단위 기본 싱크 · 어색한 문장을 클릭해 바로 확인하고 수정할 수 있어요.
+                문장을 클릭하면 해당 녹음 구간을 바로 재생해 확인할 수 있어요.
               </p>
             </div>
             <button
@@ -40,19 +47,30 @@ export function MiniPlayer() {
               chunks.map((c) => {
                 const isActive = nowPlaying?.chunkId === c.chunk_id;
                 return (
-                  <div
+                  <button
                     key={c.chunk_id}
-                    className={`p-4 rounded-xl border transition ${
+                    type="button"
+                    onClick={() => {
+                      if (c.wav_path) {
+                        setNowPlaying({
+                          url: toAssetUrl(c.wav_path) ?? "",
+                          label: `${c.speaker_name} · #${c.seq_idx}`,
+                          chunkId: c.chunk_id,
+                        });
+                      }
+                    }}
+                    className={`w-full text-left p-4 rounded-xl border transition ${
                       isActive
                         ? "bg-[var(--color-accent-soft)] border-[var(--color-accent-500)] text-[var(--color-text-primary)]"
-                        : "bg-[var(--color-bg-surface)] border-[var(--color-border-subtle)] text-[var(--color-text-secondary)]"
+                        : "bg-[var(--color-bg-surface)] border-[var(--color-border-subtle)] text-[var(--color-text-secondary)] hover:border-[var(--color-border-strong)]"
                     }`}
                   >
                     <div className="text-xs font-bold mb-1" style={{ color: c.speaker_color }}>
                       {c.speaker_name} · #{c.seq_idx}
+                      {c.wav_path ? "" : " (미제작)"}
                     </div>
                     <div className="text-base leading-relaxed">{c.display_text}</div>
-                  </div>
+                  </button>
                 );
               })
             )}
@@ -65,29 +83,35 @@ export function MiniPlayer() {
           <button
             onClick={() => {
               const el = audioRef.current;
-              if (!el) return;
-              if (el.paused) el.play().catch(() => {});
-              else el.pause();
+              if (!el || !nowPlaying?.url) return;
+              if (el.paused) {
+                el.play().catch(() => {});
+              } else {
+                el.pause();
+              }
             }}
             className="w-9 h-9 rounded-full bg-[var(--color-accent-500)] text-[#121316] flex items-center justify-center shrink-0 hover:bg-[var(--color-accent-600)]"
-            title="재생/일시정지 (Space)"
+            title="재생/일시정지"
           >
-            {audioRef.current && !audioRef.current.paused ? (
-              <Pause className="w-4 h-4" />
-            ) : (
-              <Play className="w-4 h-4 ml-0.5" />
-            )}
+            {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ml-0.5" />}
           </button>
 
           <div className="min-w-0 flex-1">
             <div className="text-xs font-semibold truncate">
-              {nowPlaying ? nowPlaying.label : "재생 중인 문장이 없습니다 (스튜디오에서 문장을 눌러 들어보세요)"}
+              {nowPlaying
+                ? nowPlaying.label
+                : "재생 중인 문장이 없습니다 (스튜디오에서 문장을 눌러 들어보세요)"}
             </div>
             <audio
               ref={audioRef}
               controls
               className="w-full h-7 mt-1"
-              onEnded={() => setNowPlaying(null)}
+              onPlay={() => setIsPlaying(true)}
+              onPause={() => setIsPlaying(false)}
+              onEnded={() => {
+                setIsPlaying(false);
+                setNowPlaying(null);
+              }}
             />
           </div>
         </div>

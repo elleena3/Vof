@@ -9,10 +9,21 @@ import {
   Undo2,
   FolderSearch,
   RefreshCw,
+  Sparkles,
+  Mic,
+  BookmarkPlus,
+  GitMerge,
 } from "lucide-react";
 import { useAppStore } from "../stores/appStore";
 import { ipc, toAssetUrl } from "../lib/tauri";
-import type { EmotionTag, ExportMode, ProjectDetailsDto, StudioChunkDto } from "../types/ipc";
+import type {
+  AnchorGenResult,
+  EmotionTag,
+  ExportMode,
+  LlmAnalysisSummary,
+  ProjectDetailsDto,
+  StudioChunkDto,
+} from "../types/ipc";
 
 const STEPS = [
   { id: 1 as const, label: "1. 책 열기" },
@@ -34,6 +45,8 @@ export function WizardPage() {
     setChunks,
     buildProgress,
     setBuildProgress,
+    activeStageNotice,
+    setActiveStageNotice,
     setNowPlaying,
     batteryPct,
     onAcPower,
@@ -48,6 +61,13 @@ export function WizardPage() {
   const [editingChunkId, setEditingChunkId] = useState<string | null>(null);
   const [editTtsText, setEditTtsText] = useState("");
   const [editDisplayToo, setEditDisplayToo] = useState(false);
+  const [editPauseMs, setEditPauseMs] = useState(300);
+  const [editSpeed, setEditSpeed] = useState(1.0);
+  const [llmBusy, setLlmBusy] = useState(false);
+  const [mergeSource, setMergeSource] = useState("");
+  const [mergeTarget, setMergeTarget] = useState("");
+  const [promptDrafts, setPromptDrafts] = useState<Record<string, string>>({});
+  const [anchorBusyId, setAnchorBusyId] = useState<string | null>(null);
 
   const listParentRef = useRef<HTMLDivElement | null>(null);
   const rowVirtualizer = useVirtualizer({
@@ -89,6 +109,82 @@ export function WizardPage() {
     setActiveProject(details);
   };
 
+  const handleRunLlmAnalysis = async () => {
+    setLlmBusy(true);
+    try {
+      const summary = await ipc<LlmAnalysisSummary>("analyze_project_with_llm", { projectId });
+      await reloadDetails();
+      await reloadChunks();
+      showToast(
+        "pass",
+        `AI 대본 분석 완료 (${summary.engine_used} · ${summary.active_device.toUpperCase()} · ${summary.total_chunks}문장, 신규 인물 ${summary.discovered_characters}명)`
+      );
+    } catch (e) {
+      showToast("warn", String(e));
+    } finally {
+      setLlmBusy(false);
+      setActiveStageNotice(null);
+    }
+  };
+
+  const handleMergeCharacters = async () => {
+    if (!mergeSource || !mergeTarget || mergeSource === mergeTarget) {
+      showToast("warn", "합칠 인물과 기준 인물을 서로 다르게 선택해 주세요.");
+      return;
+    }
+    try {
+      const n = await ipc<number>("merge_characters", {
+        projectId,
+        targetId: mergeTarget,
+        sourceId: mergeSource,
+      });
+      setMergeSource("");
+      await reloadDetails();
+      await reloadChunks();
+      showToast("pass", `인물 통합 완료 (${n}개 대사 반영 · 원하시면 합치기 취소 가능)`);
+    } catch (e) {
+      showToast("error", String(e));
+    }
+  };
+
+  const handleGenerateAnchor = async (canonicalId: string, defaultPrompt: string) => {
+    setAnchorBusyId(canonicalId);
+    try {
+      const voicePrompt = promptDrafts[canonicalId] ?? defaultPrompt;
+      const res = await ipc<AnchorGenResult>("generate_character_voice_anchor", {
+        projectId,
+        canonicalId,
+        voicePrompt,
+        sampleText: null,
+      });
+      await reloadDetails();
+      setNowPlaying({
+        url: toAssetUrl(res.anchor_wav_path) ?? "",
+        label: `기준 목소리 미리듣기 (${res.engine_used})`,
+      });
+      showToast(
+        "pass",
+        `기준 목소리 고정 완료 (${res.engine_used}${res.has_wespeaker_embedding ? " · WeSpeaker 256D 지문 저장" : ""})`
+      );
+    } catch (e) {
+      showToast("error", String(e));
+    } finally {
+      setAnchorBusyId(null);
+    }
+  };
+
+  const handleSaveGlobalVoice = async (canonicalId: string) => {
+    try {
+      const v = await ipc<{ display_name: string }>("save_character_to_global_voices", {
+        projectId,
+        canonicalId,
+      });
+      showToast("pass", `'${v.display_name}' 목소리를 글로벌 성우 보관함에 저장했습니다.`);
+    } catch (e) {
+      showToast("error", String(e));
+    }
+  };
+
   const handleStartBuild = async (chapterLimit: number | null) => {
     setWizardStep(4);
     setBuildProgress({ completed: 0, total: chunks.length || 1, currentId: "", etaSec: 0 });
@@ -102,11 +198,18 @@ export function WizardPage() {
       showToast("error", String(e));
     } finally {
       setBuildProgress(null);
+      setActiveStageNotice(null);
     }
   };
 
   const handleResynth = async (c: StudioChunkDto) => {
     try {
+      await ipc("update_chunk_pause_or_speed", {
+        projectId,
+        chunkId: c.chunk_id,
+        pauseMs: editPauseMs,
+        speed: editSpeed,
+      });
       await ipc("resynth_single_chunk", {
         input: {
           project_id: projectId,
@@ -116,7 +219,7 @@ export function WizardPage() {
           update_display_text: editDisplayToo,
           speaker_id: c.speaker_id,
           emotion: c.emotion as EmotionTag,
-          speed_rate: c.speed_rate,
+          speed_rate: editSpeed,
         },
       });
       setEditingChunkId(null);
@@ -235,25 +338,81 @@ export function WizardPage() {
                   <Undo2 className="w-3 h-3" /> 합치기 취소
                 </button>
               </div>
-              {activeProject.characters.map((ch) => (
-                <div
-                  key={ch.canonical_id}
-                  className="p-3 rounded-xl bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)] flex items-center justify-between"
-                >
-                  <div>
-                    <div className="font-bold text-sm flex items-center gap-2">
-                      <span
-                        className="w-2.5 h-2.5 rounded-full inline-block"
-                        style={{ backgroundColor: ch.color_hex }}
-                      />
-                      {ch.display_name}
-                    </div>
-                    <div className="text-[11px] text-[var(--color-text-secondary)]">
-                      {ch.role_type} · 대사 {ch.line_count}문장
+
+              <button
+                disabled={llmBusy}
+                onClick={handleRunLlmAnalysis}
+                className="w-full py-2 rounded-xl bg-[var(--color-accent-soft)] border border-[var(--color-accent-500)]/50 text-[var(--color-accent-500)] font-bold text-xs flex items-center justify-center gap-1.5"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                {llmBusy
+                  ? activeStageNotice ?? "AI 정밀 화자·감정 분석 중..."
+                  : "설치된 LLM으로 정밀 화자·감정 분석"}
+              </button>
+
+              <div className="space-y-2">
+                {activeProject.characters.map((ch) => (
+                  <div
+                    key={ch.canonical_id}
+                    className="p-3 rounded-xl bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)] flex items-center justify-between"
+                  >
+                    <div>
+                      <div className="font-bold text-sm flex items-center gap-2">
+                        <span
+                          className="w-2.5 h-2.5 rounded-full inline-block"
+                          style={{ backgroundColor: ch.color_hex }}
+                        />
+                        {ch.display_name}
+                      </div>
+                      <div className="text-[11px] text-[var(--color-text-secondary)]">
+                        {ch.role_type} · 대사 {ch.line_count}문장
+                      </div>
                     </div>
                   </div>
+                ))}
+              </div>
+
+              {/* 인물 합치기 (Merge) */}
+              {activeProject.characters.length >= 2 && (
+                <div className="p-3 rounded-xl bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)] space-y-2">
+                  <div className="text-[11px] font-bold flex items-center gap-1 text-[var(--color-text-secondary)]">
+                    <GitMerge className="w-3.5 h-3.5" /> 중복 인물 합치기
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <select
+                      value={mergeSource}
+                      onChange={(e) => setMergeSource(e.target.value)}
+                      className="px-2 py-1 rounded bg-[var(--color-bg-surface)] text-xs border border-[var(--color-border-subtle)]"
+                    >
+                      <option value="">합칠 인물...</option>
+                      {activeProject.characters.map((c) => (
+                        <option key={c.canonical_id} value={c.canonical_id} className="bg-[#1A1C21]">
+                          {c.display_name}
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      value={mergeTarget}
+                      onChange={(e) => setMergeTarget(e.target.value)}
+                      className="px-2 py-1 rounded bg-[var(--color-bg-surface)] text-xs border border-[var(--color-border-subtle)]"
+                    >
+                      <option value="">기준 인물...</option>
+                      {activeProject.characters.map((c) => (
+                        <option key={c.canonical_id} value={c.canonical_id} className="bg-[#1A1C21]">
+                          {c.display_name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <button
+                    onClick={handleMergeCharacters}
+                    className="w-full py-1.5 rounded-lg bg-[var(--color-bg-surface)] border border-[var(--color-border-strong)] text-xs font-semibold"
+                  >
+                    선택한 두 인물 합치기
+                  </button>
                 </div>
-              ))}
+              )}
+
               <button
                 onClick={() => setWizardStep(3)}
                 className="mt-auto w-full py-2.5 rounded-xl bg-[var(--color-accent-500)] text-[#121316] font-bold text-sm"
@@ -326,31 +485,75 @@ export function WizardPage() {
         )}
 
         {wizardStep === 3 && (
-          <div className="max-w-4xl mx-auto space-y-5 overflow-y-auto h-full">
-            <h2 className="text-lg font-bold">3단계: 캐릭터 목소리 고정</h2>
+          <div className="max-w-4xl mx-auto space-y-5 overflow-y-auto h-full pb-6">
+            <div>
+              <h2 className="text-lg font-bold">3단계: 캐릭터 목소리 고정 (앵커 생성 · 성우함 저장)</h2>
+              <p className="text-xs text-[var(--color-text-secondary)] mt-1">
+                목소리 분위기를 적고 [기준 목소리 생성]을 누르면 설치된 TTS AI(Qwen3-TTS / Supertonic 3)로 5~10초 앵커 음성을 만들어 고정합니다.
+              </p>
+            </div>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {activeProject.characters.map((ch) => (
-                <div
-                  key={ch.canonical_id}
-                  className="p-4 rounded-2xl bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] space-y-2"
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="font-bold flex items-center gap-2">
-                      <span
-                        className="w-3 h-3 rounded-full"
-                        style={{ backgroundColor: ch.color_hex }}
-                      />
-                      {ch.display_name}
-                    </span>
-                    <span className="text-xs px-2 py-0.5 rounded-full bg-[var(--color-status-pass)]/15 text-[var(--color-status-pass)]">
-                      {ch.is_locked ? "🔒 고정됨" : "대기"}
-                    </span>
+              {activeProject.characters.map((ch) => {
+                const draft = promptDrafts[ch.canonical_id] ?? ch.voice_prompt;
+                const isBusy = anchorBusyId === ch.canonical_id;
+                return (
+                  <div
+                    key={ch.canonical_id}
+                    className="p-4 rounded-2xl bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] space-y-2.5"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="font-bold flex items-center gap-2">
+                        <span
+                          className="w-3 h-3 rounded-full"
+                          style={{ backgroundColor: ch.color_hex }}
+                        />
+                        {ch.display_name}
+                      </span>
+                      <span className="text-xs px-2 py-0.5 rounded-full bg-[var(--color-status-pass)]/15 text-[var(--color-status-pass)]">
+                        {ch.is_locked ? "🔒 고정됨" : "대기"}
+                      </span>
+                    </div>
+                    <input
+                      value={draft}
+                      onChange={(e) =>
+                        setPromptDrafts((prev) => ({ ...prev, [ch.canonical_id]: e.target.value }))
+                      }
+                      placeholder="예: 차분하고 따뜻한 30대 여성 해설자, 느린 호흡"
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)] text-xs outline-none"
+                    />
+                    <div className="flex flex-wrap gap-2 pt-1">
+                      <button
+                        disabled={isBusy}
+                        onClick={() => handleGenerateAnchor(ch.canonical_id, ch.voice_prompt)}
+                        className="px-3 py-1.5 rounded-lg bg-[var(--color-accent-500)] text-[#121316] text-xs font-bold flex items-center gap-1"
+                      >
+                        <Mic className="w-3.5 h-3.5" />
+                        {isBusy ? "생성 중..." : "기준 목소리 생성·고정"}
+                      </button>
+                      {ch.anchor_wav_path && (
+                        <button
+                          onClick={() =>
+                            setNowPlaying({
+                              url: toAssetUrl(ch.anchor_wav_path) ?? "",
+                              label: `${ch.display_name} 기준 목소리`,
+                            })
+                          }
+                          className="px-2.5 py-1.5 rounded-lg bg-[var(--color-bg-elevated)] text-xs font-semibold flex items-center gap-1"
+                        >
+                          <Play className="w-3 h-3 text-[var(--color-accent-500)]" /> 듣기
+                        </button>
+                      )}
+                      <button
+                        onClick={() => handleSaveGlobalVoice(ch.canonical_id)}
+                        className="px-2.5 py-1.5 rounded-lg bg-[var(--color-bg-elevated)] text-xs flex items-center gap-1"
+                        title="글로벌 성우 보관함에 저장"
+                      >
+                        <BookmarkPlus className="w-3.5 h-3.5" /> 성우함 저장
+                      </button>
+                    </div>
                   </div>
-                  <p className="text-xs text-[var(--color-text-secondary)]">
-                    {ch.voice_prompt || "기본 캐릭터 보이스 프리셋"}
-                  </p>
-                </div>
-              ))}
+                );
+              })}
             </div>
             <div className="flex flex-wrap gap-3">
               <button
@@ -373,6 +576,11 @@ export function WizardPage() {
           <div className="max-w-3xl mx-auto space-y-5">
             <h2 className="text-lg font-bold">4단계: 자동 제작 & AI 자체 검수</h2>
             <div className="p-5 rounded-2xl bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] space-y-4">
+              {activeStageNotice && (
+                <div className="px-3 py-2 rounded-xl bg-[var(--color-accent-soft)] text-[var(--color-accent-500)] text-xs font-bold">
+                  ⚡ {activeStageNotice}
+                </div>
+              )}
               <div className="flex items-center justify-between text-sm">
                 <span className="font-semibold">
                   {buildProgress
@@ -416,7 +624,7 @@ export function WizardPage() {
 
         {wizardStep === 5 && (
           <div className="grid grid-cols-12 gap-4 h-full">
-            {/* 좌측 스튜디오 가상 스크롤 편집기 (58%) */}
+            {/* 좌측 스튜디오 편집기 (58%) */}
             <div className="col-span-7 bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] rounded-2xl p-4 flex flex-col">
               <div className="flex items-center justify-between pb-3">
                 <h3 className="font-bold text-sm">스튜디오 문장 검수 · A/B 재합성</h3>
@@ -444,6 +652,16 @@ export function WizardPage() {
                           #{c.seq_idx} · {c.speaker_name} · {c.emotion}
                         </span>
                         <div className="flex items-center gap-2">
+                          {c.last_cer !== null && (
+                            <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-[var(--color-bg-surface)]">
+                              CER {(c.last_cer * 100).toFixed(1)}%
+                            </span>
+                          )}
+                          {c.last_speaker_sim !== null && (
+                            <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-[var(--color-bg-surface)]">
+                              유사도 {(c.last_speaker_sim * 100).toFixed(0)}%
+                            </span>
+                          )}
                           {statusBadge(c)}
                           <span className="text-[var(--color-text-muted)]">
                             ⏱ {(c.pause_after_ms / 1000).toFixed(1)}초
@@ -451,6 +669,11 @@ export function WizardPage() {
                         </div>
                       </div>
                       <p className="text-sm">{c.display_text}</p>
+                      {c.last_reason && (
+                        <div className="text-[11px] text-[var(--color-status-warn)]">
+                          사유: {c.last_reason}
+                        </div>
+                      )}
                       {isEditing ? (
                         <div className="space-y-2 pt-2 border-t border-[var(--color-border-subtle)]">
                           <textarea
@@ -459,6 +682,32 @@ export function WizardPage() {
                             onChange={(e) => setEditTtsText(e.target.value)}
                             className="w-full p-2 rounded-lg bg-[var(--color-bg-surface)] text-xs border border-[var(--color-border-strong)]"
                           />
+                          <div className="flex flex-wrap items-center gap-4 text-xs">
+                            <label className="flex items-center gap-1.5">
+                              문장 뒤 쉬기(ms):
+                              <input
+                                type="number"
+                                min={0}
+                                max={3000}
+                                step={100}
+                                value={editPauseMs}
+                                onChange={(e) => setEditPauseMs(Number(e.target.value))}
+                                className="w-20 px-2 py-0.5 rounded bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] font-mono"
+                              />
+                            </label>
+                            <label className="flex items-center gap-1.5">
+                              말하기 속도:
+                              <input
+                                type="number"
+                                min={0.75}
+                                max={1.4}
+                                step={0.05}
+                                value={editSpeed}
+                                onChange={(e) => setEditSpeed(Number(e.target.value))}
+                                className="w-16 px-2 py-0.5 rounded bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] font-mono"
+                              />
+                            </label>
+                          </div>
                           <label className="flex items-center gap-1.5 text-xs text-[var(--color-text-secondary)]">
                             <input
                               type="checkbox"
@@ -531,11 +780,13 @@ export function WizardPage() {
                             onClick={() => {
                               setEditingChunkId(c.chunk_id);
                               setEditTtsText(c.tts_input_text);
+                              setEditPauseMs(c.pause_after_ms);
+                              setEditSpeed(c.speed_rate);
                               setEditDisplayToo(false);
                             }}
                             className="px-2.5 py-1 rounded-lg bg-[var(--color-bg-surface)] text-xs"
                           >
-                            ✏ 발음 수정/재합성
+                            ✏ 발음·속도 수정/재합성
                           </button>
                           {c.status !== "Passed" && (
                             <button

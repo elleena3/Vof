@@ -1,3 +1,5 @@
+pub mod llm_client;
+
 use ab_core::db::content_hash_str;
 use ab_core::types::{ChunkStatus, EmotionTag, MathVerbosity};
 use ab_math::{convert_text_math_to_korean, normalize_math_for_verification};

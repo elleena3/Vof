@@ -1,4 +1,5 @@
 import { useEffect } from "react";
+import { X } from "lucide-react";
 import { TitleBar } from "./components/TitleBar";
 import { SidebarRail } from "./components/SidebarRail";
 import { MiniPlayer } from "./components/MiniPlayer";
@@ -19,11 +20,14 @@ export function App() {
   const {
     tab,
     toast,
+    clearToast,
     setProfile,
     setProjects,
     setModels,
     setHeartbeat,
     setBuildProgress,
+    setDownloadProgress,
+    setActiveStageNotice,
     showToast,
   } = useAppStore();
 
@@ -48,6 +52,38 @@ export function App() {
       unlisten = await subscribeAppEvents((ev) => {
         if (ev.kind === "SystemHeartbeat") {
           setHeartbeat(ev.available_ram_gb, ev.battery_pct, ev.on_ac);
+        } else if (ev.kind === "ModelDownloadProgress") {
+          if (ev.stage === "completed") {
+            setDownloadProgress(ev.model_id, null);
+            ipc<ModelCatalogItem[]>("get_model_catalog")
+              .then(setModels)
+              .catch(() => {});
+          } else {
+            setDownloadProgress(ev.model_id, {
+              downloadedBytes: ev.downloaded_bytes,
+              totalBytes: ev.total_bytes,
+              speedMbps: ev.speed_mbps,
+              stage: ev.stage,
+            });
+          }
+        } else if (ev.kind === "StageSwitched") {
+          const label =
+            ev.stage === "llm_analysis"
+              ? `책 분석 AI 가동 중 (${ev.model_id})`
+              : ev.stage === "tts_synthesis"
+              ? `목소리 AI 가동 중 (${ev.model_id})`
+              : ev.stage === "asr_verify"
+              ? `발음 검수 AI 가동 중 (${ev.model_id})`
+              : `${ev.stage} (${ev.model_id})`;
+          setActiveStageNotice(label);
+        } else if (ev.kind === "LlmPrefillHeartbeat") {
+          if (ev.phase === "completed") {
+            setActiveStageNotice(null);
+          } else {
+            setActiveStageNotice(
+              `${ev.chapter_idx}장 AI 대본 분석 중... (${ev.elapsed_sec}초 경과)`
+            );
+          }
         } else if (ev.kind === "ChunkProgress") {
           setBuildProgress({
             completed: ev.completed,
@@ -61,7 +97,10 @@ export function App() {
             `배터리 ${ev.battery_pct}% 이하 도달로 안전 체크포인트 저장 후 일시정지했습니다.`
           );
         } else if (ev.kind === "ComputeFallbackToCpu") {
-          showToast("warn", `GPU 메모리 부족으로 CPU 안전 모드로 자동 전환했습니다: ${ev.reason}`);
+          showToast(
+            "warn",
+            `GPU 메모리 부족 또는 드라이버 문제로 CPU 안전 모드로 자동 전환했습니다: ${ev.reason}`
+          );
         }
       });
     })();
@@ -76,7 +115,16 @@ export function App() {
       window.removeEventListener("keydown", onKeyDown);
       if (unlisten) unlisten();
     };
-  }, [setBuildProgress, setHeartbeat, setModels, setProfile, setProjects, showToast]);
+  }, [
+    setActiveStageNotice,
+    setBuildProgress,
+    setDownloadProgress,
+    setHeartbeat,
+    setModels,
+    setProfile,
+    setProjects,
+    showToast,
+  ]);
 
   return (
     <div className="h-screen w-screen flex flex-col overflow-hidden bg-[var(--color-bg-canvas)] text-[var(--color-text-primary)]">
@@ -86,7 +134,7 @@ export function App() {
         <main className="flex-1 min-w-0 overflow-y-auto relative">
           {toast && (
             <div
-              className={`sticky top-3 mx-6 z-20 px-4 py-2.5 rounded-xl text-xs font-semibold border shadow-lg ${
+              className={`sticky top-3 mx-6 z-20 px-4 py-2.5 rounded-xl text-xs font-semibold border shadow-lg flex items-center justify-between gap-3 ${
                 toast.kind === "error"
                   ? "bg-[var(--color-status-fail)]/15 border-[var(--color-status-fail)]/50 text-[var(--color-status-fail)]"
                   : toast.kind === "warn"
@@ -96,7 +144,14 @@ export function App() {
                   : "bg-[var(--color-status-info)]/15 border-[var(--color-status-info)]/50 text-[var(--color-status-info)]"
               }`}
             >
-              {toast.message}
+              <span>{toast.message}</span>
+              <button
+                onClick={clearToast}
+                className="p-0.5 rounded hover:bg-black/15 shrink-0"
+                title="알림 닫기"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
             </div>
           )}
 

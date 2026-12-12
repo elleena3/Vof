@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { save } from "@tauri-apps/plugin-dialog";
 import {
   FlaskConical,
   Stethoscope,
@@ -9,13 +10,16 @@ import {
   Moon,
   Users,
   Download,
+  Play,
+  FileDown,
 } from "lucide-react";
 import { useAppStore, FontScaleMode } from "../stores/appStore";
-import { ipc } from "../lib/tauri";
+import { ipc, isTauriEnv, toAssetUrl } from "../lib/tauri";
 import type {
   AppUpdateInfo,
   BenchReport,
   ComputeDevicePolicy,
+  CpuNoiseMode,
   DoctorReport,
   GlobalVoiceDto,
 } from "../types/ipc";
@@ -41,7 +45,7 @@ export function BenchLabPage() {
         customTexts: null,
       });
       setReport(rep);
-      showToast("pass", "벤치마크 측정을 완료했습니다!");
+      showToast("pass", "벤치마크 측정을 완료했습니다! (global.sqlite에 이력 저장됨)");
     } catch (e) {
       showToast("error", String(e));
     } finally {
@@ -49,24 +53,62 @@ export function BenchLabPage() {
     }
   };
 
+  const handleExportReport = async (format: "csv" | "md") => {
+    if (!report || !isTauriEnv()) return;
+    try {
+      const dest = await save({
+        defaultPath: `${report.report_id}.${format}`,
+        filters: [
+          {
+            name: format === "csv" ? "CSV 파일" : "Markdown 리포트",
+            extensions: [format],
+          },
+        ],
+      });
+      if (!dest) return;
+      await ipc("export_bench_report", { report, format, dest });
+      showToast("pass", `벤치마크 리포트 저장 완료: ${dest}`);
+    } catch (e) {
+      showToast("error", String(e));
+    }
+  };
+
   return (
     <div className="p-6 max-w-5xl mx-auto space-y-5">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-extrabold flex items-center gap-2">
             <FlaskConical className="w-6 h-6 text-[var(--color-accent-500)]" /> 3단계 통합 모델 비교실
           </h1>
           <p className="text-xs text-[var(--color-text-secondary)] mt-1">
-            Effective RTF · 1차 통과율 · 스왑 압박을 내 PC에서 직접 실측 비교합니다.
+            Effective RTF · 1차 통과율 · Peak RAM을 내 PC의 설치된 실모델로 직접 측정 비교합니다.
           </p>
         </div>
-        <button
-          disabled={running}
-          onClick={runBench}
-          className="px-4 py-2 rounded-xl bg-[var(--color-accent-500)] text-[#121316] font-bold text-sm"
-        >
-          {running ? "측정 중..." : "▶ 비교 테스트 시작"}
-        </button>
+        <div className="flex items-center gap-2">
+          {report && (
+            <>
+              <button
+                onClick={() => handleExportReport("csv")}
+                className="px-3 py-2 rounded-xl bg-[var(--color-bg-surface)] border border-[var(--color-border-strong)] text-xs font-semibold flex items-center gap-1"
+              >
+                <FileDown className="w-3.5 h-3.5" /> CSV
+              </button>
+              <button
+                onClick={() => handleExportReport("md")}
+                className="px-3 py-2 rounded-xl bg-[var(--color-bg-surface)] border border-[var(--color-border-strong)] text-xs font-semibold flex items-center gap-1"
+              >
+                <FileDown className="w-3.5 h-3.5" /> Markdown
+              </button>
+            </>
+          )}
+          <button
+            disabled={running}
+            onClick={runBench}
+            className="px-4 py-2 rounded-xl bg-[var(--color-accent-500)] text-[#121316] font-bold text-sm"
+          >
+            {running ? "측정 중..." : "▶ 비교 테스트 시작"}
+          </button>
+        </div>
       </div>
 
       <div className="flex gap-2">
@@ -92,7 +134,7 @@ export function BenchLabPage() {
       </div>
 
       {report && (
-        <div className="rounded-2xl bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] overflow-hidden">
+        <div className="rounded-2xl bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] overflow-x-auto">
           <table className="w-full text-xs text-left">
             <thead className="bg-[var(--color-bg-elevated)] text-[var(--color-text-secondary)]">
               <tr>
@@ -101,6 +143,7 @@ export function BenchLabPage() {
                 <th className="p-3">Effective RTF</th>
                 <th className="p-3">1차 통과율</th>
                 <th className="p-3">CER</th>
+                <th className="p-3">Peak RAM</th>
                 <th className="p-3">10시간 책 예상</th>
               </tr>
             </thead>
@@ -112,6 +155,7 @@ export function BenchLabPage() {
                   <td className="p-3 font-mono">{e.effective_rtf.toFixed(3)}</td>
                   <td className="p-3">{(e.first_pass_rate * 100).toFixed(1)}%</td>
                   <td className="p-3">{(e.cer_score * 100).toFixed(2)}%</td>
+                  <td className="p-3 font-mono">{e.peak_ram_mb.toFixed(0)} MB</td>
                   <td className="p-3">약 {e.est_10h_book_minutes}분</td>
                 </tr>
               ))}
@@ -124,6 +168,7 @@ export function BenchLabPage() {
 }
 
 export function VoiceLibraryPage() {
+  const { setNowPlaying } = useAppStore();
   const [voices, setVoices] = useState<GlobalVoiceDto[]>([]);
   useEffect(() => {
     ipc<GlobalVoiceDto[]>("list_global_voices_cmd")
@@ -138,17 +183,34 @@ export function VoiceLibraryPage() {
       </h1>
       {voices.length === 0 ? (
         <div className="p-10 rounded-2xl border border-dashed border-[var(--color-border-strong)] text-center text-sm text-[var(--color-text-secondary)]">
-          저장된 공용 캐릭터 목소리가 아직 없습니다. 3단계에서 마음에 드는 목소리를 [성우함에 저장]해 여러 책에서 재사용할 수 있습니다.
+          저장된 공용 캐릭터 목소리가 아직 없습니다. 3단계에서 마음에 드는 목소리를 [성우함 저장]해 여러 책에서 재사용할 수 있습니다.
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           {voices.map((v) => (
             <div
               key={v.voice_id}
-              className="p-4 rounded-2xl bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)]"
+              className="p-4 rounded-2xl bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] flex items-start justify-between gap-3"
             >
-              <div className="font-bold">{v.display_name}</div>
-              <div className="text-xs text-[var(--color-text-secondary)] mt-1">{v.voice_prompt}</div>
+              <div>
+                <div className="font-bold">{v.display_name}</div>
+                <div className="text-xs text-[var(--color-text-secondary)] mt-1">
+                  {v.voice_prompt || `${v.gender} · ${v.age_band}`}
+                </div>
+              </div>
+              {v.anchor_wav_path && (
+                <button
+                  onClick={() =>
+                    setNowPlaying({
+                      url: toAssetUrl(v.anchor_wav_path) ?? "",
+                      label: `${v.display_name} (성우 보관함)`,
+                    })
+                  }
+                  className="px-2.5 py-1.5 rounded-lg bg-[var(--color-bg-elevated)] text-xs font-semibold flex items-center gap-1 shrink-0"
+                >
+                  <Play className="w-3.5 h-3.5 text-[var(--color-accent-500)]" /> 듣기
+                </button>
+              )}
             </div>
           ))}
         </div>
@@ -285,6 +347,8 @@ export function SettingsPage() {
     setFontScale,
     computePolicy,
     setComputePolicy,
+    noiseMode,
+    setNoiseMode,
     expertMode,
     toggleExpertMode,
     updateInfo,
@@ -312,7 +376,7 @@ export function SettingsPage() {
       <section className="p-5 rounded-2xl bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <div className="font-bold">VoxForge-RS v{updateInfo?.current_version ?? "0.2.0"}</div>
+            <div className="font-bold">VoxForge-RS v{updateInfo?.current_version ?? "0.3.0"}</div>
             <div className="text-xs text-[var(--color-text-secondary)]">
               {updateInfo?.release_notes ?? "GitHub Releases 기반 자동/수동 업데이트를 지원합니다."}
             </div>
@@ -388,6 +452,7 @@ export function SettingsPage() {
               const policy = e.target.value as ComputeDevicePolicy;
               setComputePolicy(policy);
               await ipc("set_compute_device_policy", { policy }).catch(() => {});
+              showToast("info", `연산 장치 정책을 '${policy}'로 저장했습니다.`);
             }}
             className="px-3 py-1.5 rounded-lg bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)] text-xs"
           >
@@ -395,6 +460,29 @@ export function SettingsPage() {
             <option value="CpuOnly" className="bg-[#1A1C21]">CPU 전용 고정 (저사양·저전력)</option>
             <option value="Vulkan" className="bg-[#1A1C21]">Vulkan GPU 우선</option>
             <option value="Cuda" className="bg-[#1A1C21]">NVIDIA CUDA 우선</option>
+          </select>
+        </div>
+
+        <div className="flex items-center justify-between text-sm">
+          <div>
+            <div>CPU 소음 · 발열 제한 모드</div>
+            <div className="text-xs text-[var(--color-text-secondary)]">
+              노트북 팬 소음이나 멀티태스킹이 필요할 때 CPU 추론 스레드 비중을 조절합니다.
+            </div>
+          </div>
+          <select
+            value={noiseMode}
+            onChange={async (e) => {
+              const mode = e.target.value as CpuNoiseMode;
+              setNoiseMode(mode);
+              await ipc("set_cpu_noise_mode", { mode }).catch(() => {});
+              showToast("info", `CPU 소음 모드를 '${mode}'로 저장했습니다.`);
+            }}
+            className="px-3 py-1.5 rounded-lg bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)] text-xs"
+          >
+            <option value="Quiet" className="bg-[#1A1C21]">조용함 (50% 코어 · 저소음)</option>
+            <option value="Balanced" className="bg-[#1A1C21]">균형 (75% 코어 · 기본 추천)</option>
+            <option value="Max" className="bg-[#1A1C21]">최대 성능 (전체 물리 코어)</option>
           </select>
         </div>
 

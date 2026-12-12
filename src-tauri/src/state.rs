@@ -1,9 +1,11 @@
 use ab_core::db::{get_setting, DbHandle};
 use ab_core::system_guards::default_safe_data_root;
 use ab_core::types::{
-    ComputeDevicePolicy, CpuNoiseMode, ModelManifest, SystemProfile,
+    ComputeDevicePolicy, CpuNoiseMode, ModelInstallState, ModelManifest, ModelRole, ModelSpec,
+    SystemProfile,
 };
 use anyhow::Result;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::RwLock;
@@ -22,6 +24,8 @@ pub struct AppState {
     pub is_busy: AtomicBool,
     pub pending_update_after_job: AtomicBool,
     pub build_cancel: tokio::sync::Mutex<Option<CancellationToken>>,
+    pub active_downloads: tokio::sync::Mutex<HashMap<String, CancellationToken>>,
+    pub download_states: RwLock<HashMap<String, ModelInstallState>>,
 }
 
 impl AppState {
@@ -64,6 +68,8 @@ impl AppState {
             is_busy: AtomicBool::new(false),
             pending_update_after_job: AtomicBool::new(false),
             build_cancel: tokio::sync::Mutex::new(None),
+            active_downloads: tokio::sync::Mutex::new(HashMap::new()),
+            download_states: RwLock::new(HashMap::new()),
         })
     }
 
@@ -79,7 +85,27 @@ impl AppState {
         self.is_busy.load(Ordering::SeqCst)
     }
 
-    /// 격리된 엔진 디렉터리에서 실행 파일 탐색 (사용자 GPU 가속팩 우선 → 앱 번들 CPU 기본)
+    pub fn effective_threads(&self) -> usize {
+        let cores = self.system_profile.read().unwrap().physical_cores;
+        let noise = *self.noise_mode.read().unwrap();
+        ab_profiler::safe_threads_for_noise(cores, noise)
+    }
+
+    pub fn should_try_gpu(&self) -> bool {
+        let profile = self.system_profile.read().unwrap().clone();
+        let policy = *self.compute_policy.read().unwrap();
+        if !profile.has_avx2 {
+            return false;
+        }
+        match policy {
+            ComputeDevicePolicy::CpuOnly => false,
+            ComputeDevicePolicy::Cuda => profile.gpu.supports_cuda,
+            ComputeDevicePolicy::Vulkan => profile.gpu.supports_vulkan,
+            ComputeDevicePolicy::Auto => profile.gpu.supports_cuda || profile.gpu.supports_vulkan,
+        }
+    }
+
+    /// 격리된 엔진 디렉터리에서 실행 파일 탐색 (사용자 GPU/Legacy 팩 우선 → 앱 번들 기본 → 개발 fallback)
     pub fn resolve_engine_binary(&self, engine_subdir: &str, binary_name: &str) -> Option<PathBuf> {
         let user_candidate = self
             .current_data_root()
@@ -97,7 +123,6 @@ impl AppState {
         if bundled.exists() {
             return Some(bundled);
         }
-        // 개발 환경 fallback (src-tauri/resources/engines/...)
         let dev_candidate = PathBuf::from("src-tauri/resources/engines")
             .join(engine_subdir)
             .join(binary_name);
@@ -115,11 +140,156 @@ impl AppState {
         self.resolve_engine_binary("ffmpeg", name)
     }
 
+    /// PC 환경(CUDA/Vulkan/CPU)에 따른 llama-server (GPU 후보, CPU 기본) 경로 쌍 반환
+    pub fn resolve_llama_binaries(&self) -> (Option<PathBuf>, Option<PathBuf>) {
+        #[cfg(windows)]
+        let bin = "llama-server.exe";
+        #[cfg(not(windows))]
+        let bin = "llama-server";
+
+        let profile = self.system_profile.read().unwrap().clone();
+        let policy = *self.compute_policy.read().unwrap();
+        let gpu_bin = match policy {
+            ComputeDevicePolicy::CpuOnly => None,
+            ComputeDevicePolicy::Cuda => self.resolve_engine_binary("llama-cuda", bin),
+            ComputeDevicePolicy::Vulkan => self.resolve_engine_binary("llama-vulkan", bin),
+            ComputeDevicePolicy::Auto => {
+                if profile.gpu.supports_cuda {
+                    self.resolve_engine_binary("llama-cuda", bin)
+                        .or_else(|| self.resolve_engine_binary("llama-vulkan", bin))
+                } else if profile.gpu.supports_vulkan {
+                    self.resolve_engine_binary("llama-vulkan", bin)
+                } else {
+                    None
+                }
+            }
+        };
+        let cpu_bin = self.resolve_engine_binary("llama-cpu", bin);
+        (gpu_bin, cpu_bin)
+    }
+
+    /// PC 환경(non-AVX2 Legacy / CUDA / Vulkan / CPU)에 따른 crispasr (GPU 후보, CPU 기본) 경로 쌍 반환
+    pub fn resolve_crispasr_binaries(&self) -> (Option<PathBuf>, Option<PathBuf>) {
+        #[cfg(windows)]
+        let bin = "crispasr.exe";
+        #[cfg(not(windows))]
+        let bin = "crispasr";
+
+        let profile = self.system_profile.read().unwrap().clone();
+        let policy = *self.compute_policy.read().unwrap();
+
+        if !profile.has_avx2 {
+            // non-AVX2 구형 CPU: 반드시 SSE2 legacy 빌드 우선 사용
+            let legacy = self
+                .resolve_engine_binary("crispasr-cpu-legacy", bin)
+                .or_else(|| self.resolve_engine_binary("crispasr-cpu", bin));
+            return (None, legacy);
+        }
+
+        let gpu_bin = match policy {
+            ComputeDevicePolicy::CpuOnly => None,
+            ComputeDevicePolicy::Cuda => self.resolve_engine_binary("crispasr-cuda", bin),
+            ComputeDevicePolicy::Vulkan => self.resolve_engine_binary("crispasr-vulkan", bin),
+            ComputeDevicePolicy::Auto => {
+                if profile.gpu.supports_cuda {
+                    self.resolve_engine_binary("crispasr-cuda", bin)
+                        .or_else(|| self.resolve_engine_binary("crispasr-vulkan", bin))
+                } else if profile.gpu.supports_vulkan {
+                    self.resolve_engine_binary("crispasr-vulkan", bin)
+                } else {
+                    None
+                }
+            }
+        };
+        let cpu_bin = self.resolve_engine_binary("crispasr-cpu", bin);
+        (gpu_bin, cpu_bin)
+    }
+
     pub fn resolve_ort_runtime_dir(&self) -> PathBuf {
         let bundled = self.resource_dir.join("engines").join("ort");
         if bundled.exists() {
             return bundled;
         }
-        self.current_data_root().join("engines").join("ort")
+        let user = self.current_data_root().join("engines").join("ort");
+        if user.exists() {
+            return user;
+        }
+        PathBuf::from("src-tauri/resources/engines/ort")
+    }
+
+    pub fn find_model_spec(&self, model_id: &str) -> Option<ModelSpec> {
+        self.manifest
+            .read()
+            .unwrap()
+            .models
+            .iter()
+            .find(|m| m.model_id == model_id)
+            .cloned()
+    }
+
+    pub fn is_model_files_installed(&self, spec: &ModelSpec) -> bool {
+        if spec.is_builtin {
+            return true;
+        }
+        if spec.files.is_empty() {
+            return false;
+        }
+        let root = self.current_data_root().join("models");
+        spec.files.iter().all(|f| root.join(&f.relative_path).exists())
+    }
+
+    pub fn resolve_model_file_by_role(&self, spec: &ModelSpec, role_tag: &str) -> Option<PathBuf> {
+        let root = self.current_data_root().join("models");
+        spec.files
+            .iter()
+            .find(|f| f.role_tag == role_tag)
+            .map(|f| root.join(&f.relative_path))
+            .filter(|p| p.exists())
+    }
+
+    pub fn resolve_primary_model_file(&self, spec: &ModelSpec) -> Option<PathBuf> {
+        let root = self.current_data_root().join("models");
+        let chosen = spec
+            .files
+            .iter()
+            .find(|f| {
+                matches!(
+                    f.role_tag.as_str(),
+                    "model_primary" | "talker" | "gguf" | "onnx"
+                )
+            })
+            .or_else(|| spec.files.first());
+        chosen.map(|f| root.join(&f.relative_path)).filter(|p| p.exists())
+    }
+
+    /// 지정된 역할(LLM/TTS/ASR/SpeakerGuard)에서 현재 선택(또는 설치)된 실모델 탐색
+    pub async fn resolve_installed_model_for_role(&self, role: ModelRole) -> Option<ModelSpec> {
+        let setting_key = match role {
+            ModelRole::LlmAnalysis => "default_llm_id",
+            ModelRole::TtsMain => "default_tts_id",
+            ModelRole::TtsAnchor => "default_tts_anchor_id",
+            ModelRole::AsrVerifier => "default_asr_id",
+            ModelRole::SpeakerGuard => "default_speaker_guard_id",
+        };
+        let saved_id = {
+            let conn = self.global_db.conn.lock().await;
+            get_setting(&conn, setting_key)
+                .ok()
+                .flatten()
+                .and_then(|j| serde_json::from_str::<String>(&j).ok())
+        };
+
+        let models = self.manifest.read().unwrap().models.clone();
+        if let Some(id) = saved_id {
+            if let Some(spec) = models.iter().find(|m| m.model_id == id && m.role == role) {
+                if self.is_model_files_installed(spec) {
+                    return Some(spec.clone());
+                }
+            }
+        }
+        // 사용자가 별도 선택하지 않았거나 미설치면 설치된 비-내장 모델 우선 반환
+        models
+            .into_iter()
+            .find(|m| m.role == role && !m.is_builtin && self.is_model_files_installed(m))
     }
 }

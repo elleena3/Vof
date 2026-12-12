@@ -7,36 +7,35 @@ Windows 10/11 전용 설치형 **순수 Rust + Tauri v2 + React 19** 로컬 다�
 
 ---
 
-## 핵심 특징 (v2.1 아키텍처 · Phase 1 MVP `v0.2.0`)
+## 핵심 특징 (v2.1 아키텍처 · Phase 2 실엔진 연동 `v0.3.0`)
 
 1. **5단계 적응형 하드웨어 진단 & 가변 운영 (`Tier S ~ Tier D`)**
    - `ab-profiler`가 CPU(`AVX2`/코어), **실시간 가용 RAM**, RAM 대역폭, Direct I/O NVMe, 다중 드라이브 여유 공간, **GPU(NVIDIA CUDA / AMD·Intel Vulkan / VRAM)**를 자동 진단합니다.
-   - GPU가 없어도 CPU 전용으로 안정 완주하며, GPU 보유 PC에서는 Vulkan/CUDA 가속팩을 1클릭 추천하고 VRAM 부족(OOM) 시 무중단 CPU 폴백을 수행합니다.
-   - `AVX2` 미지원 구형 CPU(`Tier D`)에서는 AVX2 전용 DLL 로딩을 차단하고 규칙 기반 대본 분석 + 경량 엔진으로 크래시 없이 실행합니다.
-2. **Windows 실전 방어 설계**
+   - GPU가 없어도 CPU 전용으로 안정 완주하며, GPU 보유 PC에서는 **모델 허브 1클릭 Vulkan/CUDA 가속팩**을 설치할 수 있고 VRAM 부족(OOM) 시 무중단 CPU 폴백을 수행합니다.
+   - `AVX2` 미지원 구형 CPU(`Tier D`)에서는 AVX2 ONNX DLL 로딩을 차단하고 `crispasr-cpu-legacy`(SSE2) 및 규칙 기반 대본 분석으로 크래시 없이 실행합니다.
+2. **Phase 2 실엔진 전체 연동 (Zero Python)**
+   - **모델 허브 실다운로드:** HTTP Range 이어받기(`.part` 충돌 방지), `huggingface.co` → `hf-mirror.com` 자동 폴백, 1.5x 디스크 여유 검증, 공유 파일 보존 삭제
+   - **실 LLM 대본 분석 (`llama-server`):** `Qwen3.5-4B/9B` · `Qwen4-35B-A3B` 상주 HTTP 추론 + 4단계 JSON 복구 + 파싱 실패 시 규칙 기반 무중단 폴백
+   - **실 TTS 음성 합성 (`CrispASR` 통합 C++ 서버):** `Supertonic 3` (200MB 단일 GGUF · 10성우 `F1..F5/M1..M5` · 44.1kHz 초고속 CPU), `Qwen3-TTS 0.6B/1.7B VoiceDesign`, `Kokoro 82M` + 미설치 시 내장 보이스 즉시 체험
+   - **실 발음·음색 역검증 (`CrispASR` + `WeSpeaker` ONNX):** `Cohere Transcribe 2 Nano/2B` 단어 타임스탬프 + 6단 한국어 G2P CER + 3단계 자동 에스컬레이션 재합성 + 256D 화자 음색 일관성 감시
+3. **Windows 실전 방어 설계**
    - OneDrive 경로 충돌 자동 감지 및 `%LOCALAPPDATA%\VoxForge\` 격리 (C드라이브 여유 부족 시 타 로컬 드라이브 자동 제안)
    - `CreateProcessW(CREATE_SUSPENDED | CREATE_NO_WINDOW)` + Windows `JobObject(KILL_ON_JOB_CLOSE)`: 검은 콘솔 창 깜빡임 0건 · 좀비 프로세스 0건
    - 엔진별 독립 디렉터리(`resources/engines/{ffmpeg,llama-cpu,crispasr-cpu,ort}`) 격리로 `ggml.dll` / `System32\onnxruntime.dll` 충돌 원천 차단
-   - 배터리 $\le 20\%$ 자동 안전 저장·일시정지, 작업 중 Windows 자동 절전 방지, 단일 인스턴스 실행 보호
-3. **실전 문서 전처리 & 한국어 수식/G2P**
-   - 다중 `.txt` 자연 정렬 합본 + 인코딩 복구 + Reflow
-   - `.epub` XML 기반 실제 DRM 판별(**폰트 난독화 오탐 방지**) + 표/각주/목차·판권 자동 처리
-   - 순수 Rust `unpdf` 기반 한국어(Adobe CMap) PDF 텍스트 추출
-   - 웹소설 프리셋(장식선 무음화, 이모지/ㅋㅋㅋ 정규화, `[상태창]` 시스템 화자 분리)
-   - 한국어 수식 구어체 변환(`ab-math`: 분수 어순 반전, `만`/`일억`/`경`, 음수·소수점·`2x`, 종성 조사 교정) 및 6단 한국어 G2P 자모 CER
+   - 배터리 ≤ 20% 자동 안전 저장·일시정지, 작업 중 Windows 자동 절전 방지, 단일 인스턴스 실행 보호
 4. **스튜디오급 편집 · 0-WAV-Read 증분 내보내기 · 4종 포맷**
-   - 불변 해시 WAV(Windows `OS Error 32` 차단) + 수정 전/후 A/B 비교 듣기 + 스냅샷 보호 고아 GC
+   - 불변 해시 WAV(Windows `OS Error 32` 차단) + 수정 전(A)/수정 후(B) 비교 듣기 + 휴지·속도 인라인 조절 + 스냅샷 보호 고아 GC
    - `chapter_cache` 기반 변경 없는 챕터 WAV 읽기 0회 증분 조립 + 2-Pass 선형 `loudnorm`(10초 미만 단문 가드)
-   - M4B(챕터/표지/SRT/LRC) · MP3 · 무손실 WAV+SRT · 오프라인 HTML 카라오케 패키지 · 경량 백업(`.voxproj.zip`)
+   - M4B(챕터/표지/SRT/LRC) · MP3 · 무손실 WAV+SRT · 오프라인 HTML 카라오케 패키지 · 3단계 실측 벤치마크(CSV/Markdown 내보내기)
 
 ---
 
 ## Windows 설치 및 실행 방법
 
-### 1) GitHub Actions에서 빌드된 설치 파일 사용 (가장 간편)
-1. 이 저장소의 **Actions → Windows Build & Release** 워크플로 또는 **Releases**에서 `VoxForge_Setup_x64.exe`를 내려받습니다.
+### 1) GitHub Releases에서 공식 설치 파일 사용 (가장 간편)
+1. 이 저장소의 **[Releases](https://github.com/elleena3/Vof/releases)** 페이지에서 최신 `VoxForge_*_x64-setup.exe`를 내려받습니다.
 2. 실행 시 미서명 앱 SmartScreen 경고가 뜨면 **추가 정보 → 실행**을 클릭해 설치합니다.
-3. 최초 실행 시 5초 PC 자동 진단 후 내 PC에 맞는 조합(또는 `[🚀 30초 체험 동화]`)으로 바로 시작할 수 있습니다.
+3. 최초 실행 시 5초 PC 자동 진단 후 **[30초 체험 동화]**로 즉시 동작을 확인하거나, **[모델 허브]**에서 `Supertonic 3 (200MB)` 등 원하는 AI 모델과 GPU 가속팩을 1클릭 설치해 실제작을 시작합니다.
 
 ### 2) Windows PC에서 직접 로컬 빌드
 **필수 도구:** Windows 10/11 (x64), Visual Studio 2022 Build Tools (Desktop C++), Rust (`x86_64-pc-windows-msvc`), Node.js 22+

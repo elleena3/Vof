@@ -1,17 +1,20 @@
-use ab_core::types::DownloadFileSpec;
+use ab_core::types::{DownloadFileSpec, ModelSpec};
 use anyhow::{bail, Context, Result};
 use futures_util::StreamExt;
 use reqwest::header::RANGE;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::ffi::OsString;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::Instant;
 use tokio::fs::OpenOptions;
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadProgressEvent {
     pub model_id: String,
     pub file_index: usize,
@@ -20,6 +23,19 @@ pub struct DownloadProgressEvent {
     pub total_bytes: u64,
     pub speed_mbps: f64,
     pub stage: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnginePackInfo {
+    pub pack_id: String,
+    pub display_name: String,
+    pub engine_subdir: String,
+    pub target_device: String, // "vulkan" | "cuda" | "cpu_legacy"
+    pub primary_binary: String,
+    pub est_size_mb: u64,
+    pub description: String,
+    pub zip_urls: Vec<String>,
+    pub installed: bool,
 }
 
 static ORT_INIT: OnceLock<Result<ort::environment::Environment, String>> = OnceLock::new();
@@ -61,7 +77,7 @@ pub fn init_isolated_ort(
 pub fn build_http_client(manual_proxy: Option<&str>) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .user_agent("VoxForge-RS/2.1")
-        .connect_timeout(std::time::Duration::from_secs(15));
+        .connect_timeout(std::time::Duration::from_secs(20));
     if let Some(proxy_url) = manual_proxy.filter(|s| !s.trim().is_empty()) {
         builder = builder.proxy(reqwest::Proxy::all(proxy_url)?);
     }
@@ -101,7 +117,7 @@ pub fn check_free_disk_space(dest_root: &Path, required_bytes: u64) -> Result<()
     Ok(())
 }
 
-/// 멀티파일 HTTP Range 이어받기 + 미러 폴백 + 스트리밍 SHA-256 검증
+/// 단일 파일 HTTP Range 이어받기 + 미러 폴백 + 스트리밍 SHA-256 / GGUF 헤더 검증
 pub async fn download_file_resumable(
     client: &reqwest::Client,
     spec: &DownloadFileSpec,
@@ -110,6 +126,16 @@ pub async fn download_file_resumable(
     mut on_bytes: impl FnMut(u64, u64),
 ) -> Result<PathBuf> {
     let final_path = dest_root.join(&spec.relative_path);
+    if final_path.exists() {
+        let len = tokio::fs::metadata(&final_path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if len > 0 {
+            on_bytes(len, spec.size_bytes.max(len));
+            return Ok(final_path);
+        }
+    }
     if let Some(parent) = final_path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
@@ -129,6 +155,20 @@ pub async fn download_file_resumable(
         }
         let resp = match req.send().await {
             Ok(r) if r.status().is_success() || r.status().as_u16() == 206 => r,
+            Ok(r) if r.status().as_u16() == 416 && existing_len > 0 => {
+                // 이미 끝까지 받아진 .part 파일일 가능성 → 크기 재확인
+                let retry_resp = client.get(url).send().await;
+                match retry_resp {
+                    Ok(rr) if rr.status().is_success() => {
+                        existing_len = 0;
+                        rr
+                    }
+                    _ => {
+                        last_err = Some(anyhow::anyhow!("HTTP 416 from {}", url));
+                        continue;
+                    }
+                }
+            }
             Ok(r) => {
                 last_err = Some(anyhow::anyhow!("HTTP {} from {}", r.status(), url));
                 continue;
@@ -143,6 +183,12 @@ pub async fn download_file_resumable(
         if !append {
             existing_len = 0;
         }
+        let content_total = resp
+            .content_length()
+            .map(|cl| if append { existing_len + cl } else { cl })
+            .unwrap_or(spec.size_bytes);
+        let expected_total = content_total.max(spec.size_bytes);
+
         let mut file = OpenOptions::new()
             .create(true)
             .write(true)
@@ -161,11 +207,12 @@ pub async fn download_file_resumable(
             let data = chunk?;
             file.write_all(&data).await?;
             downloaded += data.len() as u64;
-            on_bytes(downloaded, spec.size_bytes.max(downloaded));
+            on_bytes(downloaded, expected_total.max(downloaded));
         }
         file.flush().await?;
         drop(file);
 
+        // SHA-256 무결성 검증 (핀이 지정된 경우 엄격 검증)
         if !spec.sha256.is_empty()
             && !spec.sha256.starts_with("REPLACE")
             && !spec.sha256.starts_with("PIN_")
@@ -181,7 +228,25 @@ pub async fn download_file_resumable(
                 existing_len = 0;
                 continue;
             }
+        } else if final_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map_or(false, |e| e.eq_ignore_ascii_case("gguf"))
+        {
+            // GGUF 매직 바이트 최소 무결성 점검 (HTML 에러 페이지 다운로드 차단)
+            let mut f = std::fs::File::open(&part_path)?;
+            let mut magic = [0u8; 4];
+            if f.read_exact(&mut magic).is_err() || &magic != b"GGUF" {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                last_err = Some(anyhow::anyhow!(
+                    "GGUF 헤더 손상 ({}): 미러에서 올바른 모델 파일을 받지 못했습니다.",
+                    url
+                ));
+                existing_len = 0;
+                continue;
+            }
         }
+
         tokio::fs::rename(&part_path, &final_path).await?;
         return Ok(final_path);
     }
@@ -189,10 +254,323 @@ pub async fn download_file_resumable(
         .context("ERR_DOWNLOAD_NETWORK")
 }
 
+/// 모델 명세 전체(멀티 파일/샤드/공용 토크나이저 포함) 이어받기 다운로드
+pub async fn download_model_spec(
+    client: &reqwest::Client,
+    spec: &ModelSpec,
+    models_root: &Path,
+    cancel: &CancellationToken,
+    mut on_progress: impl FnMut(DownloadProgressEvent),
+) -> Result<u64> {
+    if spec.is_builtin || spec.files.is_empty() {
+        return Ok(0);
+    }
+
+    let total_files = spec.files.len();
+    let total_expected: u64 = spec.files.iter().map(|f| f.size_bytes).sum();
+
+    // 아직 받지 않은 잔여 바이트 기준 1.5x 디스크 여유 검증
+    let mut remaining_bytes = 0u64;
+    for f in &spec.files {
+        let p = models_root.join(&f.relative_path);
+        if !p.exists() {
+            let part_len = tokio::fs::metadata(make_part_path(&p))
+                .await
+                .map(|m| m.len())
+                .unwrap_or(0);
+            remaining_bytes += f.size_bytes.saturating_sub(part_len);
+        }
+    }
+    check_free_disk_space(models_root, remaining_bytes)?;
+
+    let mut completed_prefix_bytes = 0u64;
+    let started = Instant::now();
+    let mut last_emit = Instant::now();
+    let mut last_bytes_snapshot = 0u64;
+
+    for (idx, fspec) in spec.files.iter().enumerate() {
+        let mut file_done = 0u64;
+        let path = download_file_resumable(
+            client,
+            fspec,
+            models_root,
+            cancel,
+            |cur, file_total| {
+                file_done = cur;
+                let agg_done = completed_prefix_bytes + cur;
+                let agg_total = total_expected.max(completed_prefix_bytes + file_total);
+                let now = Instant::now();
+                let dt = now.duration_since(last_emit).as_secs_f64();
+                if dt >= 0.25 || cur >= file_total {
+                    let speed = if dt > 0.01 {
+                        (agg_done.saturating_sub(last_bytes_snapshot) as f64 / 1_048_576.0) / dt
+                    } else {
+                        let total_dt = now.duration_since(started).as_secs_f64().max(0.05);
+                        (agg_done as f64 / 1_048_576.0) / total_dt
+                    };
+                    last_emit = now;
+                    last_bytes_snapshot = agg_done;
+                    on_progress(DownloadProgressEvent {
+                        model_id: spec.model_id.clone(),
+                        file_index: idx + 1,
+                        total_files,
+                        downloaded_bytes: agg_done,
+                        total_bytes: agg_total,
+                        speed_mbps: (speed * 10.0).round() / 10.0,
+                        stage: "downloading".into(),
+                    });
+                }
+            },
+        )
+        .await?;
+
+        let actual_len = tokio::fs::metadata(&path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(file_done.max(fspec.size_bytes));
+        completed_prefix_bytes += actual_len;
+    }
+
+    on_progress(DownloadProgressEvent {
+        model_id: spec.model_id.clone(),
+        file_index: total_files,
+        total_files,
+        downloaded_bytes: completed_prefix_bytes,
+        total_bytes: completed_prefix_bytes.max(total_expected),
+        speed_mbps: 0.0,
+        stage: "completed".into(),
+    });
+    Ok(completed_prefix_bytes)
+}
+
+/// 모델 파일 안전 삭제 (다른 설치 모델과 공유 중인 토크나이저 등은 보존)
+pub fn delete_model_files(
+    target: &ModelSpec,
+    models_root: &Path,
+    all_specs: &[ModelSpec],
+) -> Result<u64> {
+    let mut shared_paths: HashSet<String> = HashSet::new();
+    for other in all_specs {
+        if other.model_id == target.model_id {
+            continue;
+        }
+        let other_installed = !other.files.is_empty()
+            && other
+                .files
+                .iter()
+                .all(|f| models_root.join(&f.relative_path).exists());
+        if other_installed {
+            for f in &other.files {
+                shared_paths.insert(f.relative_path.clone());
+            }
+        }
+    }
+
+    let mut freed = 0u64;
+    for f in &target.files {
+        if shared_paths.contains(&f.relative_path) {
+            continue;
+        }
+        let p = models_root.join(&f.relative_path);
+        for candidate in [p.clone(), make_part_path(&p)] {
+            if candidate.exists() {
+                if let Ok(meta) = std::fs::metadata(&candidate) {
+                    freed += meta.len();
+                }
+                let _ = std::fs::remove_file(&candidate);
+            }
+        }
+    }
+    Ok(freed)
+}
+
+/// Windows GPU 가속팩(Vulkan/CUDA) 및 구형 non-AVX2 CPU 팩 카탈로그
+pub fn catalog_engine_packs(engines_root: &Path) -> Vec<EnginePackInfo> {
+    let packs = vec![
+        EnginePackInfo {
+            pack_id: "llama_vulkan".into(),
+            display_name: "llama.cpp Vulkan GPU 가속팩 (AMD · Intel · NVIDIA 공용)".into(),
+            engine_subdir: "llama-vulkan".into(),
+            target_device: "vulkan".into(),
+            primary_binary: "llama-server.exe".into(),
+            est_size_mb: 48,
+            description: "AMD Radeon · Intel Arc · NVIDIA GPU에서 대본 분석(LLM)을 Vulkan으로 가속합니다.".into(),
+            zip_urls: vec![
+                "https://github.com/ggml-org/llama.cpp/releases/download/b13171/llama-b13171-bin-win-vulkan-x64.zip".into(),
+            ],
+            installed: false,
+        },
+        EnginePackInfo {
+            pack_id: "llama_cuda".into(),
+            display_name: "llama.cpp NVIDIA CUDA 12.4 가속팩 (RTX/GTX 추천)".into(),
+            engine_subdir: "llama-cuda".into(),
+            target_device: "cuda".into(),
+            primary_binary: "llama-server.exe".into(),
+            est_size_mb: 340,
+            description: "NVIDIA CUDA GPU에서 대본 분석(LLM)을 최고 속도로 가속합니다 (CUDA 런타임 DLL 포함).".into(),
+            zip_urls: vec![
+                "https://github.com/ggml-org/llama.cpp/releases/download/b13171/llama-b13171-bin-win-cuda-12.4-x64.zip".into(),
+                "https://github.com/ggml-org/llama.cpp/releases/download/b13171/cudart-llama-bin-win-cuda-12.4-x64.zip".into(),
+            ],
+            installed: false,
+        },
+        EnginePackInfo {
+            pack_id: "crispasr_vulkan".into(),
+            display_name: "CrispASR Vulkan GPU 가속팩 (TTS · 발음 검수 가속)".into(),
+            engine_subdir: "crispasr-vulkan".into(),
+            target_device: "vulkan".into(),
+            primary_binary: "crispasr.exe".into(),
+            est_size_mb: 45,
+            description: "Supertonic 3 · Qwen3-TTS · Cohere Transcribe 2를 Vulkan GPU로 가속합니다.".into(),
+            zip_urls: vec![
+                "https://github.com/CrispStrobe/CrispASR/releases/download/v0.8.59/crispasr-windows-x86_64-vulkan.zip".into(),
+            ],
+            installed: false,
+        },
+        EnginePackInfo {
+            pack_id: "crispasr_cuda".into(),
+            display_name: "CrispASR NVIDIA CUDA 가속팩 (TTS · 발음 검수 최고속)".into(),
+            engine_subdir: "crispasr-cuda".into(),
+            target_device: "cuda".into(),
+            primary_binary: "crispasr.exe".into(),
+            est_size_mb: 220,
+            description: "NVIDIA GPU에서 Qwen3-TTS · Supertonic 3 · Cohere ASR을 CUDA로 가속합니다.".into(),
+            zip_urls: vec![
+                "https://github.com/CrispStrobe/CrispASR/releases/download/v0.8.59/crispasr-windows-x86_64-cuda.zip".into(),
+            ],
+            installed: false,
+        },
+        EnginePackInfo {
+            pack_id: "crispasr_legacy_cpu".into(),
+            display_name: "구형 CPU 호환팩 (non-AVX2 / SSE2 안전 빌드)".into(),
+            engine_subdir: "crispasr-cpu-legacy".into(),
+            target_device: "cpu_legacy".into(),
+            primary_binary: "crispasr.exe".into(),
+            est_size_mb: 28,
+            description: "AVX2가 없는 구형 Intel/AMD PC에서도 크래시 없이 Supertonic 3 · Cohere ASR을 실행합니다.".into(),
+            zip_urls: vec![
+                "https://github.com/CrispStrobe/CrispASR/releases/download/v0.8.59/crispasr-windows-x86_64-cpu-legacy.zip".into(),
+            ],
+            installed: false,
+        },
+    ];
+
+    packs
+        .into_iter()
+        .map(|mut p| {
+            p.installed = engines_root
+                .join(&p.engine_subdir)
+                .join(&p.primary_binary)
+                .exists();
+            p
+        })
+        .collect()
+}
+
+/// GPU / 구형 CPU 엔진 가속팩 1클릭 다운로드 및 격리 폴더 압축 해제
+pub async fn download_and_extract_engine_pack(
+    client: &reqwest::Client,
+    pack: &EnginePackInfo,
+    engines_root: &Path,
+    cancel: &CancellationToken,
+    mut on_progress: impl FnMut(DownloadProgressEvent),
+) -> Result<PathBuf> {
+    let target_dir = engines_root.join(&pack.engine_subdir);
+    tokio::fs::create_dir_all(&target_dir).await?;
+    let tmp_dir = engines_root.join("_pack_tmp").join(&pack.pack_id);
+    tokio::fs::create_dir_all(&tmp_dir).await?;
+
+    let total_zips = pack.zip_urls.len();
+    for (idx, url) in pack.zip_urls.iter().enumerate() {
+        let zip_name = format!("part_{}.zip", idx + 1);
+        let spec = DownloadFileSpec {
+            relative_path: zip_name.clone(),
+            role_tag: "engine_pack".into(),
+            size_bytes: (pack.est_size_mb * 1_048_576) / (total_zips.max(1) as u64),
+            sha256: "PIN_ON_RELEASE".into(),
+            urls: vec![url.clone()],
+        };
+        let zip_path = download_file_resumable(
+            client,
+            &spec,
+            &tmp_dir,
+            cancel,
+            |cur, tot| {
+                on_progress(DownloadProgressEvent {
+                    model_id: pack.pack_id.clone(),
+                    file_index: idx + 1,
+                    total_files: total_zips,
+                    downloaded_bytes: cur,
+                    total_bytes: tot,
+                    speed_mbps: 0.0,
+                    stage: "downloading".into(),
+                });
+            },
+        )
+        .await?;
+
+        on_progress(DownloadProgressEvent {
+            model_id: pack.pack_id.clone(),
+            file_index: idx + 1,
+            total_files: total_zips,
+            downloaded_bytes: 1,
+            total_bytes: 1,
+            speed_mbps: 0.0,
+            stage: "extracting".into(),
+        });
+
+        let td = target_dir.clone();
+        let zp = zip_path.clone();
+        tokio::task::spawn_blocking(move || extract_binaries_from_zip(&zp, &td)).await??;
+        let _ = tokio::fs::remove_file(&zip_path).await;
+    }
+
+    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+    on_progress(DownloadProgressEvent {
+        model_id: pack.pack_id.clone(),
+        file_index: total_zips,
+        total_files: total_zips,
+        downloaded_bytes: 1,
+        total_bytes: 1,
+        speed_mbps: 0.0,
+        stage: "completed".into(),
+    });
+    Ok(target_dir)
+}
+
+/// ZIP 내부의 실행 파일(.exe)과 공존 DLL(.dll)만 안전하게 격리 엔진 디렉터리로 추출
+pub fn extract_binaries_from_zip(zip_path: &Path, dest_dir: &Path) -> Result<usize> {
+    std::fs::create_dir_all(dest_dir)?;
+    let file = std::fs::File::open(zip_path)?;
+    let mut archive = zip::ZipArchive::new(file).context("엔진 가속팩 ZIP 열기 실패")?;
+    let mut count = 0usize;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i)?;
+        if entry.is_dir() {
+            continue;
+        }
+        let Some(fname) = Path::new(entry.name()).file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let lower = fname.to_lowercase();
+        let keep = lower.ends_with(".exe")
+            || lower.ends_with(".dll")
+            || lower.ends_with(".so")
+            || lower.ends_with(".dylib");
+        if !keep {
+            continue;
+        }
+        let out_path = dest_dir.join(fname);
+        let mut out_file = std::fs::File::create(&out_path)?;
+        std::io::copy(&mut entry, &mut out_file)?;
+        count += 1;
+    }
+    Ok(count)
+}
+
 pub async fn compute_file_sha256(path: &Path) -> Result<String> {
     let p = path.to_path_buf();
     tokio::task::spawn_blocking(move || -> Result<String> {
-        use std::io::Read;
         let mut f = std::fs::File::open(&p)?;
         let mut hasher = Sha256::new();
         let mut buf = vec![0u8; 1024 * 1024];
@@ -222,7 +600,6 @@ pub fn dry_run_validate_custom_model(
         .to_lowercase();
     match ext.as_str() {
         "gguf" => {
-            use std::io::Read;
             let mut f = std::fs::File::open(path)?;
             let mut header = [0u8; 8];
             f.read_exact(&mut header)
@@ -274,6 +651,7 @@ pub fn dry_run_validate_custom_model(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     #[test]
     fn part_path_prevents_onnx_and_onnx_data_collision() {
@@ -307,6 +685,33 @@ mod tests {
         let err = dry_run_validate_custom_model(&fake_onnx, "TtsMain", false, &tmp).unwrap_err();
         assert!(err.to_string().contains("ERR_NO_AVX2_LEGACY_CPU"));
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn extracts_only_binaries_and_dlls_from_engine_pack_zip() {
+        let tmp = std::env::temp_dir().join(format!("vof_pack_zip_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let zpath = tmp.join("pack.zip");
+        {
+            let f = std::fs::File::create(&zpath).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("nested/llama-server.exe", opts).unwrap();
+            zw.write_all(b"MZ_FAKE").unwrap();
+            zw.start_file("nested/ggml-vulkan.dll", opts).unwrap();
+            zw.write_all(b"DLL_FAKE").unwrap();
+            zw.start_file("nested/README.txt", opts).unwrap();
+            zw.write_all(b"ignore me").unwrap();
+            zw.finish().unwrap();
+        }
+        let dest = tmp.join("out");
+        let n = extract_binaries_from_zip(&zpath, &dest).unwrap();
+        assert_eq!(n, 2);
+        assert!(dest.join("llama-server.exe").exists());
+        assert!(dest.join("ggml-vulkan.dll").exists());
+        assert!(!dest.join("README.txt").exists());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

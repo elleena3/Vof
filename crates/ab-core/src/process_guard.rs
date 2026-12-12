@@ -19,8 +19,17 @@ pub struct GuardedChild {
 
 impl GuardedChild {
     pub fn spawn(binary_path: &Path, args: &[String], work_dir: Option<&Path>) -> Result<Self> {
+        Self::spawn_with_env(binary_path, args, work_dir, &[])
+    }
+
+    pub fn spawn_with_env(
+        binary_path: &Path,
+        args: &[String],
+        work_dir: Option<&Path>,
+        extra_env: &[(&str, &str)],
+    ) -> Result<Self> {
         verify_sidecar_alive(binary_path)?;
-        Self::spawn_platform(binary_path, args, work_dir)
+        Self::spawn_platform(binary_path, args, work_dir, extra_env)
     }
 
     pub fn pid(&self) -> u32 {
@@ -31,6 +40,20 @@ impl GuardedChild {
         #[cfg(not(windows))]
         {
             self.child.id()
+        }
+    }
+
+    /// 사이드카가 아직 살아 있는지 논블로킹 확인 (GPU OOM 즉시 크래시 조기 감지용)
+    pub fn is_alive(&mut self) -> bool {
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+            use windows_sys::Win32::System::Threading::WaitForSingleObject;
+            WaitForSingleObject(self.process_handle as *mut _, 0) == WAIT_TIMEOUT
+        }
+        #[cfg(not(windows))]
+        {
+            matches!(self.child.try_wait(), Ok(None))
         }
     }
 
@@ -50,6 +73,7 @@ impl GuardedChild {
         binary_path: &Path,
         args: &[String],
         work_dir: Option<&Path>,
+        extra_env: &[(&str, &str)],
     ) -> Result<Self> {
         use std::os::unix::process::CommandExt;
         use std::process::{Command, Stdio};
@@ -59,6 +83,9 @@ impl GuardedChild {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
         if let Some(dir) = work_dir {
             cmd.current_dir(dir);
         }
@@ -80,7 +107,9 @@ impl GuardedChild {
         binary_path: &Path,
         args: &[String],
         work_dir: Option<&Path>,
+        extra_env: &[(&str, &str)],
     ) -> Result<Self> {
+        use std::collections::BTreeMap;
         use std::ffi::OsStr;
         use std::os::windows::ffi::OsStrExt;
         use std::ptr::null;
@@ -92,7 +121,7 @@ impl GuardedChild {
         };
         use windows_sys::Win32::System::Threading::{
             CreateProcessW, ResumeThread, TerminateProcess, CREATE_NO_WINDOW, CREATE_SUSPENDED,
-            PROCESS_INFORMATION, STARTUPINFOW,
+            CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION, STARTUPINFOW,
         };
 
         fn to_wide_null(s: &OsStr) -> Vec<u16> {
@@ -131,6 +160,29 @@ impl GuardedChild {
         let mut cmdline_w = to_wide_null(OsStr::new(&cmdline));
         let work_dir_w = work_dir.map(|d| to_wide_null(d.as_os_str()));
 
+        // extra_env가 있을 때만 현재 환경 + 추가 변수를 Unicode 환경 블록으로 구성
+        let env_block: Option<Vec<u16>> = if extra_env.is_empty() {
+            None
+        } else {
+            let mut map: BTreeMap<String, String> = std::env::vars().collect();
+            for (k, v) in extra_env {
+                map.insert((*k).to_string(), (*v).to_string());
+            }
+            let mut block: Vec<u16> = Vec::new();
+            for (k, v) in map {
+                let entry = format!("{}={}", k, v);
+                block.extend(OsStr::new(&entry).encode_wide());
+                block.push(0);
+            }
+            block.push(0);
+            Some(block)
+        };
+
+        let mut flags = CREATE_SUSPENDED | CREATE_NO_WINDOW;
+        if env_block.is_some() {
+            flags |= CREATE_UNICODE_ENVIRONMENT;
+        }
+
         unsafe {
             let mut si: STARTUPINFOW = std::mem::zeroed();
             si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
@@ -142,8 +194,10 @@ impl GuardedChild {
                 null(),
                 null(),
                 0,
-                CREATE_SUSPENDED | CREATE_NO_WINDOW,
-                null(),
+                flags,
+                env_block
+                    .as_ref()
+                    .map_or(null(), |b| b.as_ptr() as *const _),
                 work_dir_w.as_ref().map_or(null(), |v| v.as_ptr()),
                 &si,
                 &mut pi,

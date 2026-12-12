@@ -1,8 +1,11 @@
+use ab_core::process_guard::GuardedChild;
+use ab_core::system_guards::{allocate_ephemeral_loopback_port, generate_session_bearer_token};
 use ab_core::types::EmotionTag;
-use anyhow::Result;
+use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EmotionAnchorRoute {
@@ -54,20 +57,25 @@ pub fn route_emotion_to_anchor(emotion: EmotionTag) -> EmotionAnchorRoute {
     }
 }
 
-/// 프리셋 엔진(Supertonic 3 / Kokoro)용 결정론적 화자 슬롯 매퍼
-pub fn map_voice_preset_slot(gender: &str, age_band: &str, speaker_idx: usize) -> String {
+/// Supertonic 3 GGUF 내장 10종 성우 슬롯 (F1..F5, M1..M5) 결정론적 매퍼
+pub fn map_supertonic_voice_preset(gender: &str, age_band: &str, speaker_idx: usize) -> String {
     let g = gender.to_lowercase();
     let a = age_band.to_lowercase();
     let pool: &[&str] = match (g.as_str(), a.as_str()) {
-        ("male", "elder") => &["M_ELDER_01", "M_ELDER_02"],
-        ("male", "child") => &["M_YOUNG_01", "M_YOUNG_02"],
-        ("male", _) => &["M_ADULT_01", "M_ADULT_02", "M_ADULT_03", "M_ADULT_04"],
-        ("female", "elder") => &["F_ELDER_01", "F_ELDER_02"],
-        ("female", "child") => &["F_YOUNG_01", "F_YOUNG_02"],
-        ("female", _) => &["F_ADULT_01", "F_ADULT_02", "F_ADULT_03", "F_ADULT_04"],
-        _ => &["NARRATOR_01", "NARRATOR_02"],
+        ("male", "elder") => &["M5", "M4"],
+        ("male", "child") => &["M2", "M3"],
+        ("male", _) => &["M1", "M2", "M3", "M4", "M5"],
+        ("female", "elder") => &["F5", "F4"],
+        ("female", "child") => &["F2", "F3"],
+        ("female", _) => &["F1", "F2", "F3", "F4", "F5"],
+        _ => &["M1", "F1", "M2", "F2"],
     };
     pool[speaker_idx % pool.len()].to_string()
+}
+
+/// 범용 프리셋 엔진용 화자 슬롯 매퍼 (하위 호환 유지)
+pub fn map_voice_preset_slot(gender: &str, age_band: &str, speaker_idx: usize) -> String {
+    map_supertonic_voice_preset(gender, age_band, speaker_idx)
 }
 
 /// 3단계 에스컬레이션 재시도 정책
@@ -115,7 +123,6 @@ pub fn split_at_clause_midpoint(text: &str) -> Option<(String, String)> {
         let is_break = matches!(c, ',' | '，' | ';' | ' ' | '·');
         if is_break {
             let d = i.abs_diff(mid);
-            // 쉼표에 가중치 우선
             let weighted = if matches!(c, ',' | '，' | ';') {
                 d / 2
             } else {
@@ -147,6 +154,7 @@ pub struct SynthRequest {
     pub anchor_wav_path: Option<PathBuf>,
     pub anchor_transcript: Option<String>,
     pub preset_slot: Option<String>,
+    pub voice_prompt: Option<String>,
     pub seed: i64,
     pub temperature: f32,
     pub speed_rate: f32,
@@ -164,7 +172,253 @@ pub trait TTSEngine: Send + Sync {
     async fn synthesize(&self, req: &SynthRequest) -> Result<SynthAudio>;
 }
 
-/// Qwen3-TTS 상주 HTTP 서버 (`tts-server.exe`, qwentts.cpp OpenAI-compatible + 클론 보이스 레지스트리)
+#[derive(Debug, Clone)]
+pub struct CrispAsrTtsLaunchConfig {
+    pub gpu_binary: Option<PathBuf>,
+    pub cpu_binary: PathBuf,
+    pub backend: String, // "supertonic" | "qwen3-tts" | "qwen3-tts-1.7b-voicedesign" | "kokoro"
+    pub model_path: PathBuf,
+    pub codec_path: Option<PathBuf>,
+    pub voice_dir: Option<PathBuf>,
+    pub default_voice_file: Option<PathBuf>,
+    pub default_lang: String,
+    pub threads: usize,
+    pub try_gpu: bool,
+}
+
+/// CrispASR 통합 TTS 상주 HTTP 서버 (`crispasr.exe --server`)
+/// Supertonic 3 / Qwen3-TTS 0.6B / Qwen3-TTS 1.7B VoiceDesign / Kokoro 82M을 단일 C++ 바이너리로 구동.
+/// GPU 기동 실패(VRAM 부족 등) 시 CPU 안전 빌드로 무중단 폴백합니다.
+pub struct CrispAsrTtsServer {
+    child: GuardedChild,
+    pub base_url: String,
+    pub bearer_token: String,
+    pub backend: String,
+    pub active_device: String, // "gpu" | "cpu"
+    pub fallback_reason: Option<String>,
+    http: reqwest::Client,
+}
+
+impl CrispAsrTtsServer {
+    pub async fn start_adaptive(cfg: &CrispAsrTtsLaunchConfig) -> Result<Self> {
+        let mut fallback_reason: Option<String> = None;
+
+        if cfg.try_gpu {
+            if let Some(gpu_bin) = &cfg.gpu_binary {
+                if gpu_bin.exists() {
+                    match Self::spawn_and_wait(gpu_bin, cfg, "gpu", None).await {
+                        Ok(server) => return Ok(server),
+                        Err(e) => {
+                            let reason = format!(
+                                "GPU TTS 엔진({}) 기동 실패 → CPU 안전 모드로 전환 ({})",
+                                cfg.backend, e
+                            );
+                            tracing::warn!("{}", reason);
+                            fallback_reason = Some(reason);
+                        }
+                    }
+                }
+            }
+        }
+
+        Self::spawn_and_wait(&cfg.cpu_binary, cfg, "cpu", fallback_reason).await
+    }
+
+    async fn spawn_and_wait(
+        binary: &Path,
+        cfg: &CrispAsrTtsLaunchConfig,
+        device_tag: &str,
+        fallback_reason: Option<String>,
+    ) -> Result<Self> {
+        let port = allocate_ephemeral_loopback_port()?;
+        let bearer = generate_session_bearer_token();
+
+        let mut args = vec![
+            "--server".to_string(),
+            "--backend".to_string(),
+            cfg.backend.clone(),
+            "-m".to_string(),
+            cfg.model_path.to_string_lossy().to_string(),
+            "-l".to_string(),
+            cfg.default_lang.clone(),
+            "-t".to_string(),
+            cfg.threads.max(1).to_string(),
+            "--host".to_string(),
+            "127.0.0.1".to_string(),
+            "--port".to_string(),
+            port.to_string(),
+            "--no-spoken-disclaimer".to_string(),
+            "--accept-marking-responsibility".to_string(),
+        ];
+        if let Some(codec) = &cfg.codec_path {
+            if codec.exists() {
+                args.push("--codec-model".to_string());
+                args.push(codec.to_string_lossy().to_string());
+            }
+        }
+        if let Some(vdir) = &cfg.voice_dir {
+            if vdir.exists() {
+                args.push("--voice-dir".to_string());
+                args.push(vdir.to_string_lossy().to_string());
+            }
+        }
+        if let Some(vf) = &cfg.default_voice_file {
+            if vf.exists() {
+                args.push("--voice".to_string());
+                args.push(vf.to_string_lossy().to_string());
+            }
+        }
+
+        let work_dir = binary.parent();
+        let mut child = GuardedChild::spawn_with_env(
+            binary,
+            &args,
+            work_dir,
+            &[("CRISPASR_API_KEYS", bearer.as_str())],
+        )?;
+
+        let base_url = format!("http://127.0.0.1:{}", port);
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(180))
+            .build()?;
+
+        let deadline = Instant::now() + Duration::from_secs(90);
+        let health_url = format!("{}/health", base_url);
+        loop {
+            if !child.is_alive() {
+                bail!(
+                    "CrispASR TTS 서버({})가 모델 로딩 중 조기 종료되었습니다.",
+                    cfg.backend
+                );
+            }
+            if let Ok(resp) = http.get(&health_url).send().await {
+                if resp.status().is_success() {
+                    break;
+                }
+            }
+            if Instant::now() >= deadline {
+                bail!("CrispASR TTS 서버 /health 준비 시간 초과 (90초)");
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+
+        Ok(Self {
+            child,
+            base_url,
+            bearer_token: bearer,
+            backend: cfg.backend.clone(),
+            active_device: device_tag.to_string(),
+            fallback_reason,
+            http,
+        })
+    }
+
+    pub fn peak_ram_mb(&self) -> f64 {
+        self.child.memory_snapshot().working_set_mb
+    }
+
+    pub fn engine(&self) -> CrispAsrTtsEngine {
+        CrispAsrTtsEngine {
+            base_url: self.base_url.clone(),
+            bearer_token: self.bearer_token.clone(),
+            backend: self.backend.clone(),
+            http: self.http.clone(),
+        }
+    }
+}
+
+/// CrispASR `/v1/audio/speech` OpenAI-compatible HTTP TTS 클라이언트
+#[derive(Clone)]
+pub struct CrispAsrTtsEngine {
+    base_url: String,
+    bearer_token: String,
+    backend: String,
+    http: reqwest::Client,
+}
+
+impl CrispAsrTtsEngine {
+    pub fn new(base_url: String, bearer_token: String, backend: String) -> Self {
+        Self {
+            base_url: base_url.trim_end_matches('/').to_string(),
+            bearer_token,
+            backend,
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(180))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl TTSEngine for CrispAsrTtsEngine {
+    fn engine_name(&self) -> &str {
+        &self.backend
+    }
+
+    async fn synthesize(&self, req: &SynthRequest) -> Result<SynthAudio> {
+        let route = route_emotion_to_anchor(req.emotion);
+        let speed = (req.speed_rate * route.speed_mult).clamp(0.5, 2.0);
+        let temp = (req.temperature + route.temp_delta).clamp(0.0, 1.2);
+
+        let mut payload = serde_json::json!({
+            "model": self.backend,
+            "input": req.text,
+            "language": req.lang,
+            "speed": speed,
+            "seed": req.seed.abs(),
+            "response_format": "wav",
+            "spoken_disclaimer": false
+        });
+
+        if self.backend == "supertonic" {
+            let preset = req
+                .preset_slot
+                .clone()
+                .unwrap_or_else(|| "M1".to_string());
+            payload["voice"] = serde_json::Value::String(preset);
+        } else if self.backend.contains("voicedesign") {
+            payload["temperature"] = serde_json::json!(temp);
+            if let Some(instr) = &req.voice_prompt {
+                if !instr.trim().is_empty() {
+                    payload["instructions"] = serde_json::Value::String(instr.clone());
+                }
+            }
+        } else if self.backend.contains("qwen3-tts") {
+            payload["temperature"] = serde_json::json!(temp);
+            if let Some(anchor) = &req.anchor_wav_path {
+                if let Some(fname) = anchor.file_name().and_then(|s| s.to_str()) {
+                    payload["voice"] = serde_json::Value::String(fname.to_string());
+                    payload["consent_attestation"] =
+                        serde_json::Value::String("Local user-created audiobook voice anchor".into());
+                }
+            }
+            if let Some(rt) = &req.anchor_transcript {
+                if !rt.trim().is_empty() {
+                    payload["ref_text"] = serde_json::Value::String(rt.clone());
+                }
+            }
+        } else if let Some(preset) = &req.preset_slot {
+            payload["voice"] = serde_json::Value::String(preset.clone());
+        }
+
+        let resp = self
+            .http
+            .post(format!("{}/v1/audio/speech", self.base_url))
+            .bearer_auth(&self.bearer_token)
+            .json(&payload)
+            .send()
+            .await
+            .context("CrispASR TTS HTTP 호출 실패")?
+            .error_for_status()
+            .context("CrispASR TTS HTTP 오류 응답")?;
+
+        let wav_bytes = resp.bytes().await?;
+        decode_wav_bytes_to_f32(&wav_bytes)
+    }
+}
+
+/// 독립형 qwentts.cpp 상주 HTTP 서버 (`tts-server.exe`) 지원 어댑터
 pub struct QwenTtsServerEngine {
     base_url: String,
     bearer_token: String,
@@ -347,9 +601,31 @@ pub fn decode_wav_bytes_to_f32(bytes: &[u8]) -> Result<SynthAudio> {
     })
 }
 
+/// f32 PCM을 메모리 내 16-bit WAV 바이트로 인코딩 (ASR 전송 / 테스트용)
+pub fn encode_f32_to_wav_bytes(samples: &[f32], sample_rate: u32) -> Result<Vec<u8>> {
+    let mut buf = std::io::Cursor::new(Vec::new());
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    {
+        let mut writer = hound::WavWriter::new(&mut buf, spec)?;
+        for &s in samples {
+            let clamped = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            writer.write_sample(clamped)?;
+        }
+        writer.finalize()?;
+    }
+    Ok(buf.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     #[test]
     fn maps_all_five_emotions_to_three_anchors() {
@@ -358,6 +634,13 @@ mod tests {
         assert_eq!(route_emotion_to_anchor(EmotionTag::Intense).anchor_slot, "intense");
         assert_eq!(route_emotion_to_anchor(EmotionTag::Joyful).anchor_slot, "neutral");
         assert_eq!(route_emotion_to_anchor(EmotionTag::Tense).anchor_slot, "intense");
+    }
+
+    #[test]
+    fn maps_supertonic_voices_to_f1_f5_and_m1_m5() {
+        assert_eq!(map_supertonic_voice_preset("Female", "Adult", 0), "F1");
+        assert_eq!(map_supertonic_voice_preset("Male", "Elder", 0), "M5");
+        assert_eq!(map_supertonic_voice_preset("Female", "Child", 1), "F3");
     }
 
     #[test]
@@ -375,5 +658,54 @@ mod tests {
         assert!(escalation_params_for_attempt(100, 0).is_some());
         assert!(escalation_params_for_attempt(100, 2).unwrap().split_clause);
         assert!(escalation_params_for_attempt(100, 3).is_none());
+    }
+
+    #[tokio::test]
+    async fn crispasr_tts_engine_sends_bearer_and_decodes_wav() {
+        let wav_bytes = encode_f32_to_wav_bytes(&vec![0.1f32; 2400], 24_000).unwrap();
+        let wav_clone = wav_bytes.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                assert!(req_str.contains("authorization: Bearer secret123") || req_str.contains("Authorization: Bearer secret123"));
+                assert!(req_str.contains("\"spoken_disclaimer\":false"));
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    wav_clone.len()
+                );
+                let _ = sock.write_all(header.as_bytes()).await;
+                let _ = sock.write_all(&wav_clone).await;
+            }
+        });
+
+        let eng = CrispAsrTtsEngine::new(
+            format!("http://{}", addr),
+            "secret123".into(),
+            "supertonic".into(),
+        );
+        let audio = eng
+            .synthesize(&SynthRequest {
+                text: "안녕하세요, 테스트입니다.".into(),
+                lang: "ko".into(),
+                speaker_id: "narrator".into(),
+                emotion: EmotionTag::Neutral,
+                anchor_wav_path: None,
+                anchor_transcript: None,
+                preset_slot: Some("M1".into()),
+                voice_prompt: None,
+                seed: 42,
+                temperature: 0.7,
+                speed_rate: 1.0,
+            })
+            .await
+            .unwrap();
+        assert_eq!(audio.sample_rate, 24_000);
+        assert_eq!(audio.samples.len(), 2400);
     }
 }

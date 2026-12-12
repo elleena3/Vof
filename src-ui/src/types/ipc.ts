@@ -213,6 +213,34 @@ export interface BenchReport {
   entries: BenchModelResult[];
 }
 
+export interface EnginePackInfo {
+  pack_id: string;
+  display_name: string;
+  engine_subdir: string;
+  target_device: string;
+  primary_binary: string;
+  est_size_mb: number;
+  description: string;
+  zip_urls: string[];
+  installed: boolean;
+}
+
+export interface LlmAnalysisSummary {
+  engine_used: string;
+  active_device: string;
+  chapters_analyzed: number;
+  total_chunks: number;
+  discovered_characters: number;
+  fallback_notice: string | null;
+}
+
+export interface AnchorGenResult {
+  canonical_id: string;
+  anchor_wav_path: string;
+  engine_used: string;
+  has_wespeaker_embedding: boolean;
+}
+
 export type AppEvent =
   | { kind: "SystemHeartbeat"; available_ram_gb: number; battery_pct: number | null; on_ac: boolean }
   | { kind: "UpdateAvailable"; info: AppUpdateInfo }

@@ -6,10 +6,14 @@ license.workspace = true
 
 [dependencies]
 ab-core = { path = "../ab-core" }
+ab-downloader = { path = "../ab-downloader" }
 ab-math = { path = "../ab-math" }
 anyhow.workspace = true
 ndarray.workspace = true
+ort.workspace = true
 reqwest.workspace = true
 rustfft.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true

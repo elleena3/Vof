@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "ab-audio"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ab-core",
  "anyhow",
@@ -20,7 +20,7 @@ dependencies = [
 
 [[package]]
 name = "ab-bench"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -32,7 +32,7 @@ dependencies = [
 
 [[package]]
 name = "ab-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -50,7 +50,7 @@ dependencies = [
 
 [[package]]
 name = "ab-downloader"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ab-core",
  "anyhow",
@@ -65,11 +65,12 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "zip 2.6.1",
 ]
 
 [[package]]
 name = "ab-math"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ab-core",
  "once_cell",
@@ -78,7 +79,7 @@ dependencies = [
 
 [[package]]
 name = "ab-parser"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ab-core",
  "ab-math",
@@ -88,15 +89,18 @@ dependencies = [
  "once_cell",
  "quick-xml 0.37.5",
  "regex",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "tokio",
+ "tracing",
  "unpdf",
  "zip 2.6.1",
 ]
 
 [[package]]
 name = "ab-profiler"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ab-core",
  "anyhow",
@@ -109,7 +113,7 @@ dependencies = [
 
 [[package]]
 name = "ab-tts"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ab-core",
  "anyhow",
@@ -125,16 +129,20 @@ dependencies = [
 
 [[package]]
 name = "ab-verifier"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ab-core",
+ "ab-downloader",
  "ab-math",
  "anyhow",
  "ndarray 0.16.1",
+ "ort",
  "reqwest 0.12.28",
  "rustfft",
  "serde",
  "serde_json",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -5534,7 +5542,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "voxforge-app"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ab-audio",
  "ab-bench",

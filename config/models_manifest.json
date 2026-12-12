@@ -1,6 +1,6 @@
 {
-  "manifest_version": "2026.12.2",
-  "updated_at": "2026-12-12T12:00:00Z",
+  "manifest_version": "2026.12.3",
+  "updated_at": "2026-12-12T14:45:00Z",
   "models": [
     {
       "model_id": "rule_based_parser",
@@ -30,7 +30,7 @@
     },
     {
       "model_id": "qwen35_4b_q4",
-      "display_name": "Qwen3.5-4B (경량 CPU 대본 분석)",
+      "display_name": "Qwen3.5-4B (경량 CPU/GPU 대본 분석)",
       "role": "LlmAnalysis",
       "backend": "llama_server",
       "supported_devices": ["cpu", "vulkan", "cuda"],
@@ -54,9 +54,9 @@
       "demo_audio_url": null,
       "files": [
         {
-          "relative_path": "llm/qwen35-4b/Qwen3.5-4B-Instruct-Q4_K_M.gguf",
+          "relative_path": "llm/qwen35-4b/Qwen3.5-4B-Q4_K_M.gguf",
           "role_tag": "model_primary",
-          "size_bytes": 2700000000,
+          "size_bytes": 2740000000,
           "sha256": "PIN_ON_RELEASE",
           "urls": [
             "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf",
@@ -91,9 +91,9 @@
       "demo_audio_url": null,
       "files": [
         {
-          "relative_path": "llm/qwen35-9b/Qwen3.5-9B-Instruct-Q4_K_M.gguf",
+          "relative_path": "llm/qwen35-9b/Qwen3.5-9B-Q4_K_M.gguf",
           "role_tag": "model_primary",
-          "size_bytes": 5800000000,
+          "size_bytes": 5820000000,
           "sha256": "PIN_ON_RELEASE",
           "urls": [
             "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/main/Qwen3.5-9B-Q4_K_M.gguf",
@@ -208,74 +208,56 @@
     },
     {
       "model_id": "supertonic3_onnx",
-      "display_name": "Supertonic 3 (초고속 저사양 CPU 추천)",
+      "display_name": "Supertonic 3 (초고속 저사양 CPU 추천 · 10성우 내장)",
       "role": "TtsMain",
-      "backend": "supertonic_ort",
-      "supported_devices": ["cpu", "directml"],
+      "backend": "crispasr_supertonic",
+      "supported_devices": ["cpu", "vulkan", "cuda"],
       "is_new": true,
       "is_builtin": false,
-      "min_available_ram_gb": 1.2,
+      "min_available_ram_gb": 1.0,
       "min_vram_gb_for_gpu": null,
       "requires_nvme": false,
-      "min_free_disk_gb": 0.8,
-      "requires_avx2": true,
+      "min_free_disk_gb": 0.4,
+      "requires_avx2": false,
       "default_ctx": 0,
-      "extra_args": [],
+      "extra_args": ["--backend", "supertonic"],
       "ple_relative_path": null,
       "sample_rate": 44100,
       "supports_cloning": false,
       "supports_voice_design": false,
       "supported_langs": ["ko", "en", "ja"],
       "scores": { "speed": 5, "quality": 4, "ram_burden": 1 },
-      "tags": ["초고속", "저사양 추천", "한국어 44.1kHz"],
-      "short_guide": "GPU 없는 저사양 PC에서도 매우 빠르고 또렷하게 한국어를 읽는 99M 경량 ONNX 엔진입니다.",
+      "tags": ["초고속", "200MB 단일파일", "저사양 추천", "한국어 44.1kHz"],
+      "short_guide": "GPU 없는 저사양·구형 CPU PC에서도 200MB 단일 GGUF로 10명(남5·여5) 한국어 성우를 초고속 합성합니다.",
       "demo_audio_url": null,
       "files": [
         {
-          "relative_path": "tts/supertonic3/text_encoder.onnx",
-          "role_tag": "onnx",
-          "size_bytes": 120000000,
+          "relative_path": "tts/supertonic3/supertonic3-f16.gguf",
+          "role_tag": "model_primary",
+          "size_bytes": 210000000,
           "sha256": "PIN_ON_RELEASE",
-          "urls": ["https://huggingface.co/Supertone/supertonic-3/resolve/main/onnx/text_encoder.onnx"]
-        },
-        {
-          "relative_path": "tts/supertonic3/latent_denoiser.onnx",
-          "role_tag": "onnx",
-          "size_bytes": 180000000,
-          "sha256": "PIN_ON_RELEASE",
-          "urls": ["https://huggingface.co/Supertone/supertonic-3/resolve/main/onnx/latent_denoiser.onnx"]
-        },
-        {
-          "relative_path": "tts/supertonic3/voice_decoder.onnx",
-          "role_tag": "onnx",
-          "size_bytes": 110000000,
-          "sha256": "PIN_ON_RELEASE",
-          "urls": ["https://huggingface.co/Supertone/supertonic-3/resolve/main/onnx/voice_decoder.onnx"]
-        },
-        {
-          "relative_path": "tts/supertonic3/tts.json",
-          "role_tag": "config",
-          "size_bytes": 16000,
-          "sha256": "PIN_ON_RELEASE",
-          "urls": ["https://huggingface.co/Supertone/supertonic-3/resolve/main/onnx/tts.json"]
+          "urls": [
+            "https://huggingface.co/cstr/supertonic-3-GGUF/resolve/main/supertonic3-f16.gguf",
+            "https://hf-mirror.com/cstr/supertonic-3-GGUF/resolve/main/supertonic3-f16.gguf"
+          ]
         }
       ]
     },
     {
       "model_id": "qwen3_06b_base",
-      "display_name": "Qwen3-TTS 0.6B (본편 클로닝 추천)",
+      "display_name": "Qwen3-TTS 0.6B (본편 목소리 클로닝 추천)",
       "role": "TtsMain",
-      "backend": "qwentts_server",
+      "backend": "crispasr_qwen3_tts",
       "supported_devices": ["cpu", "vulkan", "cuda"],
       "is_new": false,
       "is_builtin": false,
       "min_available_ram_gb": 2.5,
       "min_vram_gb_for_gpu": 4.0,
       "requires_nvme": false,
-      "min_free_disk_gb": 2.5,
-      "requires_avx2": true,
+      "min_free_disk_gb": 2.2,
+      "requires_avx2": false,
       "default_ctx": 0,
-      "extra_args": [],
+      "extra_args": ["--backend", "qwen3-tts"],
       "ple_relative_path": null,
       "sample_rate": 24000,
       "supports_cloning": true,
@@ -283,22 +265,28 @@
       "supported_langs": ["ko", "en", "ja"],
       "scores": { "speed": 3, "quality": 4, "ram_burden": 2 },
       "tags": ["다화자 추천", "목소리 고정", "한국어 자연스러움"],
-      "short_guide": "고정해 둔 캐릭터 목소리로 장편 소설 전체를 일관되게 낭독합니다.",
+      "short_guide": "고정해 둔 캐릭터 목소리(WAV 앵커)로 장편 소설 전체를 일관되게 낭독합니다.",
       "demo_audio_url": null,
       "files": [
         {
-          "relative_path": "tts/qwen3-06b/qwen-talker-0.6b-base-q8_0.gguf",
+          "relative_path": "tts/qwen3-06b/qwen3-tts-12hz-0.6b-base-q8_0.gguf",
           "role_tag": "talker",
-          "size_bytes": 950000000,
+          "size_bytes": 986000000,
           "sha256": "PIN_ON_RELEASE",
-          "urls": ["https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF/resolve/main/qwen-talker-0.6b-base-q8_0.gguf"]
+          "urls": [
+            "https://huggingface.co/cstr/qwen3-tts-0.6b-base-GGUF/resolve/main/qwen3-tts-12hz-0.6b-base-q8_0.gguf",
+            "https://hf-mirror.com/cstr/qwen3-tts-0.6b-base-GGUF/resolve/main/qwen3-tts-12hz-0.6b-base-q8_0.gguf"
+          ]
         },
         {
-          "relative_path": "tts/qwen3-shared/qwen-tokenizer-12hz-f32.gguf",
-          "role_tag": "tokenizer",
+          "relative_path": "tts/qwen3-shared/qwen3-tts-tokenizer-12hz.gguf",
+          "role_tag": "codec",
           "size_bytes": 380000000,
           "sha256": "PIN_ON_RELEASE",
-          "urls": ["https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF/resolve/main/qwen-tokenizer-12hz-f32.gguf"]
+          "urls": [
+            "https://huggingface.co/cstr/qwen3-tts-tokenizer-12hz-GGUF/resolve/main/qwen3-tts-tokenizer-12hz.gguf",
+            "https://hf-mirror.com/cstr/qwen3-tts-tokenizer-12hz-GGUF/resolve/main/qwen3-tts-tokenizer-12hz.gguf"
+          ]
         }
       ]
     },
@@ -306,7 +294,7 @@
       "model_id": "qwen3_17b_anchor",
       "display_name": "Qwen3-TTS 1.7B VoiceDesign (캐릭터 목소리 창조)",
       "role": "TtsAnchor",
-      "backend": "qwentts_server",
+      "backend": "crispasr_qwen3_voicedesign",
       "supported_devices": ["cpu", "vulkan", "cuda"],
       "is_new": false,
       "is_builtin": false,
@@ -314,9 +302,9 @@
       "min_vram_gb_for_gpu": 6.0,
       "requires_nvme": false,
       "min_free_disk_gb": 3.5,
-      "requires_avx2": true,
+      "requires_avx2": false,
       "default_ctx": 0,
-      "extra_args": [],
+      "extra_args": ["--backend", "qwen3-tts-1.7b-voicedesign"],
       "ple_relative_path": null,
       "sample_rate": 24000,
       "supports_cloning": false,
@@ -324,56 +312,75 @@
       "supported_langs": ["ko", "en", "ja"],
       "scores": { "speed": 2, "quality": 5, "ram_burden": 3 },
       "tags": ["목소리 창조", "감정 표현", "앵커 생성"],
-      "short_guide": "한 줄 분위기 설명만으로 새 캐릭터의 기준 목소리(5~10초 앵커)를 만들어냅니다.",
+      "short_guide": "한 줄 분위기 설명만으로 새 캐릭터의 기준 목소리(5~10초 앵커 WAV)를 생성합니다.",
       "demo_audio_url": null,
       "files": [
         {
-          "relative_path": "tts/qwen3-17b/qwen-talker-1.7b-voicedesign-q8_0.gguf",
+          "relative_path": "tts/qwen3-17b/qwen3-tts-12hz-1.7b-voicedesign-q8_0.gguf",
           "role_tag": "talker",
-          "size_bytes": 2100000000,
+          "size_bytes": 1980000000,
           "sha256": "PIN_ON_RELEASE",
-          "urls": ["https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF/resolve/main/qwen-talker-1.7b-voicedesign-q8_0.gguf"]
+          "urls": [
+            "https://huggingface.co/cstr/qwen3-tts-1.7b-voicedesign-GGUF/resolve/main/qwen3-tts-12hz-1.7b-voicedesign-q8_0.gguf",
+            "https://hf-mirror.com/cstr/qwen3-tts-1.7b-voicedesign-GGUF/resolve/main/qwen3-tts-12hz-1.7b-voicedesign-q8_0.gguf"
+          ]
         },
         {
-          "relative_path": "tts/qwen3-shared/qwen-tokenizer-12hz-f32.gguf",
-          "role_tag": "tokenizer",
+          "relative_path": "tts/qwen3-shared/qwen3-tts-tokenizer-12hz.gguf",
+          "role_tag": "codec",
           "size_bytes": 380000000,
           "sha256": "PIN_ON_RELEASE",
-          "urls": ["https://huggingface.co/Serveurperso/Qwen3-TTS-GGUF/resolve/main/qwen-tokenizer-12hz-f32.gguf"]
+          "urls": [
+            "https://huggingface.co/cstr/qwen3-tts-tokenizer-12hz-GGUF/resolve/main/qwen3-tts-tokenizer-12hz.gguf",
+            "https://hf-mirror.com/cstr/qwen3-tts-tokenizer-12hz-GGUF/resolve/main/qwen3-tts-tokenizer-12hz.gguf"
+          ]
         }
       ]
     },
     {
       "model_id": "kokoro_82m_en",
-      "display_name": "Kokoro 82M (영어 원서 초고속)",
+      "display_name": "Kokoro 82M (영어 원서 초고속 GGUF)",
       "role": "TtsMain",
-      "backend": "kokoro_ort",
-      "supported_devices": ["cpu"],
+      "backend": "crispasr_kokoro",
+      "supported_devices": ["cpu", "vulkan", "cuda"],
       "is_new": false,
       "is_builtin": false,
-      "min_available_ram_gb": 0.8,
+      "min_available_ram_gb": 0.6,
       "min_vram_gb_for_gpu": null,
       "requires_nvme": false,
-      "min_free_disk_gb": 0.5,
-      "requires_avx2": true,
+      "min_free_disk_gb": 0.3,
+      "requires_avx2": false,
       "default_ctx": 0,
-      "extra_args": [],
+      "extra_args": ["--backend", "kokoro"],
       "ple_relative_path": null,
       "sample_rate": 24000,
       "supports_cloning": false,
       "supports_voice_design": false,
       "supported_langs": ["en"],
       "scores": { "speed": 5, "quality": 4, "ram_burden": 1 },
-      "tags": ["영어원서", "초경량"],
+      "tags": ["영어원서", "초경량 135MB"],
       "short_guide": "영어 원서 오디오북을 초고속 CPU 연산으로 자연스럽게 낭독합니다.",
       "demo_audio_url": null,
       "files": [
         {
-          "relative_path": "tts/kokoro-82m/kokoro-v1.0.onnx",
-          "role_tag": "onnx",
-          "size_bytes": 325000000,
+          "relative_path": "tts/kokoro-82m/kokoro-82m-q8_0.gguf",
+          "role_tag": "model_primary",
+          "size_bytes": 135000000,
           "sha256": "PIN_ON_RELEASE",
-          "urls": ["https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main/onnx/model.onnx"]
+          "urls": [
+            "https://huggingface.co/cstr/kokoro-82m-GGUF/resolve/main/kokoro-82m-q8_0.gguf",
+            "https://hf-mirror.com/cstr/kokoro-82m-GGUF/resolve/main/kokoro-82m-q8_0.gguf"
+          ]
+        },
+        {
+          "relative_path": "tts/kokoro-82m/kokoro-voice-af_heart.gguf",
+          "role_tag": "voice_pack",
+          "size_bytes": 520000,
+          "sha256": "PIN_ON_RELEASE",
+          "urls": [
+            "https://huggingface.co/cstr/kokoro-voices-GGUF/resolve/main/kokoro-voice-af_heart.gguf",
+            "https://hf-mirror.com/cstr/kokoro-voices-GGUF/resolve/main/kokoro-voice-af_heart.gguf"
+          ]
         }
       ]
     },
@@ -391,25 +398,25 @@
       "min_free_disk_gb": 1.0,
       "requires_avx2": false,
       "default_ctx": 0,
-      "extra_args": ["--mode", "verbatim"],
+      "extra_args": ["--backend", "cohere_v2"],
       "ple_relative_path": null,
       "sample_rate": 16000,
       "supports_cloning": false,
       "supports_voice_design": false,
       "supported_langs": ["ko", "en", "ja"],
       "scores": { "speed": 5, "quality": 4, "ram_burden": 1 },
-      "tags": ["필수 1차 검수", "초경량", "단일 GGUF", "CPU/GPU 겸용"],
+      "tags": ["필수 1차 검수", "504MB 경량", "단일 GGUF", "CPU/GPU 겸용"],
       "short_guide": "CrispASR GGUF로 모든 문장의 발음 누락과 말꼬리 잘림을 초고속 1차 검사합니다.",
       "demo_audio_url": null,
       "files": [
         {
-          "relative_path": "asr/transcribe2-nano/cohere-transcribe-2.0-nano-q8_0.gguf",
+          "relative_path": "asr/transcribe2-nano/cohere-transcribe-2-nano-q8_0.gguf",
           "role_tag": "gguf",
-          "size_bytes": 520000000,
+          "size_bytes": 504000000,
           "sha256": "PIN_ON_RELEASE",
           "urls": [
-            "https://huggingface.co/cstr/cohere-transcribe-2.0-nano-GGUF/resolve/main/cohere-transcribe-2.0-nano-q8_0.gguf",
-            "https://hf-mirror.com/cstr/cohere-transcribe-2.0-nano-GGUF/resolve/main/cohere-transcribe-2.0-nano-q8_0.gguf"
+            "https://huggingface.co/cstr/cohere-transcribe-2.0-nano-GGUF/resolve/main/cohere-transcribe-2-nano-q8_0.gguf",
+            "https://hf-mirror.com/cstr/cohere-transcribe-2.0-nano-GGUF/resolve/main/cohere-transcribe-2-nano-q8_0.gguf"
           ]
         }
       ]
@@ -425,10 +432,10 @@
       "min_available_ram_gb": 3.0,
       "min_vram_gb_for_gpu": 4.0,
       "requires_nvme": false,
-      "min_free_disk_gb": 3.0,
+      "min_free_disk_gb": 3.5,
       "requires_avx2": false,
       "default_ctx": 0,
-      "extra_args": ["--mode", "verbatim", "--word-timestamps"],
+      "extra_args": ["--backend", "cohere_v2"],
       "ple_relative_path": null,
       "sample_rate": 16000,
       "supports_cloning": false,
@@ -440,13 +447,13 @@
       "demo_audio_url": null,
       "files": [
         {
-          "relative_path": "asr/transcribe2-2b/cohere-transcribe-2.0-q8_0.gguf",
+          "relative_path": "asr/transcribe2-2b/cohere-transcribe-2-q8_0.gguf",
           "role_tag": "gguf",
           "size_bytes": 2300000000,
           "sha256": "PIN_ON_RELEASE",
           "urls": [
-            "https://huggingface.co/cstr/cohere-transcribe-2.0-GGUF/resolve/main/cohere-transcribe-2.0-q8_0.gguf",
-            "https://hf-mirror.com/cstr/cohere-transcribe-2.0-GGUF/resolve/main/cohere-transcribe-2.0-q8_0.gguf"
+            "https://huggingface.co/cstr/cohere-transcribe-2.0-GGUF/resolve/main/cohere-transcribe-2-q8_0.gguf",
+            "https://hf-mirror.com/cstr/cohere-transcribe-2.0-GGUF/resolve/main/cohere-transcribe-2-q8_0.gguf"
           ]
         }
       ]
@@ -472,16 +479,19 @@
       "supports_voice_design": false,
       "supported_langs": ["ko", "en", "ja"],
       "scores": { "speed": 5, "quality": 5, "ram_burden": 1 },
-      "tags": ["목소리 고정", "화자 지문 256D"],
+      "tags": ["목소리 고정", "화자 지문 256D", "26MB 초경량"],
       "short_guide": "각 문장이 등록된 캐릭터의 원래 목소리와 일치하는지 256차원 음색 지문으로 감시합니다.",
       "demo_audio_url": null,
       "files": [
         {
           "relative_path": "speaker/wespeaker/wespeaker_voxceleb_resnet34_lm.onnx",
           "role_tag": "onnx",
-          "size_bytes": 26000000,
+          "size_bytes": 26500000,
           "sha256": "PIN_ON_RELEASE",
-          "urls": ["https://huggingface.co/Alkd/speaker-embedding-onnx/resolve/main/wespeaker_voxceleb_resnet34_lm.onnx"]
+          "urls": [
+            "https://huggingface.co/Alkd/speaker-embedding-onnx/resolve/main/wespeaker_voxceleb_resnet34_lm.onnx",
+            "https://hf-mirror.com/Alkd/speaker-embedding-onnx/resolve/main/wespeaker_voxceleb_resnet34_lm.onnx"
+          ]
         }
       ]
     }
