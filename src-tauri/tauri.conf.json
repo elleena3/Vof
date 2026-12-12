@@ -4,9 +4,15 @@
   "version": "0.2.0",
   "identifier": "org.voxforge.desktop",
   "build": {
-    "beforeDevCommand": "npm --prefix src-ui run dev",
+    "beforeDevCommand": {
+      "script": "npm run dev",
+      "cwd": "../src-ui"
+    },
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "npm --prefix src-ui run build",
+    "beforeBuildCommand": {
+      "script": "npm run build",
+      "cwd": "../src-ui"
+    },
     "frontendDist": "../src-ui/dist"
   },
   "app": {
@@ -40,7 +46,7 @@
       "icons/icon.ico"
     ],
     "resources": {
-      "resources/engines/**/*": "engines/",
+      "resources/engines": "engines",
       "../config/models_manifest.json": "config/models_manifest.json"
     },
     "windows": {

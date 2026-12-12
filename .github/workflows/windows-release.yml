@@ -33,9 +33,10 @@ jobs:
           node-version: "22"
 
       - name: Build React 19 UI
+        working-directory: src-ui
         run: |
-          npm --prefix src-ui install
-          npm --prefix src-ui run build
+          npm install
+          npm run build
 
   windows-nsis-build:
     name: Windows x64 Test & NSIS Installer
@@ -61,7 +62,8 @@ jobs:
           node-version: "22"
 
       - name: Install UI dependencies
-        run: npm --prefix src-ui install
+        working-directory: src-ui
+        run: npm install
 
       - name: Fetch isolated Windows sidecars (FFmpeg, llama.cpp CPU, CrispASR CPU, ONNX Runtime)
         shell: pwsh
@@ -69,7 +71,7 @@ jobs:
 
       - name: Build Tauri v2 Windows NSIS Installer
         shell: pwsh
-        run: .\src-ui\node_modules\.bin\tauri.cmd build --bundles nsis
+        run: .\src-ui\node_modules\.bin\tauri.cmd build --bundles nsis --ci
 
       - name: Upload Windows NSIS Installer Artifact
         uses: actions/upload-artifact@v4

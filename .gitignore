@@ -5,6 +5,7 @@
 !/src-tauri/resources/engines/.gitkeep
 /src-ui/node_modules
 /src-ui/dist
+/src-ui/package-lock.json
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm

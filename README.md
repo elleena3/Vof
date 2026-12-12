@@ -46,13 +46,13 @@ Windows 10/11 전용 설치형 **순수 Rust + Tauri v2 + React 19** 로컬 다�
 .\scripts\fetch-sidecars.ps1
 
 # 2. 프론트엔드 의존성 설치
-npm --prefix src-ui install
+Push-Location src-ui; npm install; Pop-Location
 
 # 3. 개발 모드 실행
-npx --prefix src-ui tauri dev
+.\src-ui\node_modules\.bin\tauri.cmd dev
 
-# 4. Windows NSIS 설치 마법사(VoxForge_Setup_x64.exe) 빌드
-npx --prefix src-ui tauri build
+# 4. Windows NSIS 설치 마법사(VoxForge_*_x64-setup.exe) 빌드
+.\src-ui\node_modules\.bin\tauri.cmd build --bundles nsis
 ```
 
 ---

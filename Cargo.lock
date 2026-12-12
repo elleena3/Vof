@@ -15,7 +15,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "tracing",
  "zip 2.6.1",
 ]
 
@@ -105,7 +104,6 @@ dependencies = [
  "serde",
  "sha2 0.10.9",
  "sysinfo",
- "tracing",
  "windows-sys 0.59.0",
 ]
 
