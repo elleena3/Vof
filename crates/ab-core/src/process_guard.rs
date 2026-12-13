@@ -57,6 +57,31 @@ impl GuardedChild {
         }
     }
 
+    /// 종료된 사이드카의 프로세스 종료 코드 반환 (진단용)
+    pub fn exit_code(&mut self) -> Option<u32> {
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::System::Threading::GetExitCodeProcess;
+            const STILL_ACTIVE: u32 = 259;
+            let mut code: u32 = 0;
+            if GetExitCodeProcess(self.process_handle as *mut _, &mut code) != 0
+                && code != STILL_ACTIVE
+            {
+                return Some(code);
+            }
+            None
+        }
+        #[cfg(not(windows))]
+        {
+            self.child
+                .try_wait()
+                .ok()
+                .flatten()
+                .and_then(|s| s.code())
+                .map(|c| c as u32)
+        }
+    }
+
     pub fn memory_snapshot(&self) -> ProcessMemorySnapshot {
         #[cfg(windows)]
         {

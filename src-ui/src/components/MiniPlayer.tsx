@@ -1,18 +1,20 @@
 import { useEffect, useRef, useState } from "react";
 import { Play, Pause, Subtitles, X } from "lucide-react";
 import { useAppStore } from "../stores/appStore";
-import { toAssetUrl } from "../lib/tauri";
+import { resolvePlayableAudioUrl } from "../lib/tauri";
 
 export function MiniPlayer() {
-  const { nowPlaying, karaokeOpen, setKaraokeOpen, chunks, setNowPlaying } = useAppStore();
+  const { nowPlaying, karaokeOpen, setKaraokeOpen, chunks, setNowPlaying, showToast } = useAppStore();
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
 
   useEffect(() => {
-    if (nowPlaying?.url && audioRef.current) {
-      audioRef.current.src = nowPlaying.url;
-      audioRef.current
-        .play()
+    const el = audioRef.current;
+    if (nowPlaying?.url && el) {
+      el.pause();
+      el.src = nowPlaying.url;
+      el.load();
+      el.play()
         .then(() => setIsPlaying(true))
         .catch(() => setIsPlaying(false));
     } else {
@@ -50,10 +52,11 @@ export function MiniPlayer() {
                   <button
                     key={c.chunk_id}
                     type="button"
-                    onClick={() => {
+                    onClick={async () => {
                       if (c.wav_path) {
+                        const url = await resolvePlayableAudioUrl(c.wav_path);
                         setNowPlaying({
-                          url: toAssetUrl(c.wav_path) ?? "",
+                          url,
                           label: `${c.speaker_name} · #${c.seq_idx}`,
                           chunkId: c.chunk_id,
                         });
@@ -85,7 +88,8 @@ export function MiniPlayer() {
               const el = audioRef.current;
               if (!el || !nowPlaying?.url) return;
               if (el.paused) {
-                el.play().catch(() => {});
+                if (el.ended) el.currentTime = 0;
+                el.play().catch((err) => showToast("warn", `오디오 재생 실패: ${String(err)}`));
               } else {
                 el.pause();
               }
@@ -100,7 +104,7 @@ export function MiniPlayer() {
             <div className="text-xs font-semibold truncate">
               {nowPlaying
                 ? nowPlaying.label
-                : "재생 중인 문장이 없습니다 (스튜디오에서 문장을 눌러 들어보세요)"}
+                : "재생 중인 오디오가 없습니다 (모델 허브 [목소리 테스트] 또는 3·5단계에서 [듣기]를 눌러보세요)"}
             </div>
             <audio
               ref={audioRef}
@@ -108,9 +112,12 @@ export function MiniPlayer() {
               className="w-full h-7 mt-1"
               onPlay={() => setIsPlaying(true)}
               onPause={() => setIsPlaying(false)}
-              onEnded={() => {
-                setIsPlaying(false);
-                setNowPlaying(null);
+              onEnded={() => setIsPlaying(false)}
+              onError={() => {
+                if (nowPlaying?.url) {
+                  setIsPlaying(false);
+                  showToast("warn", "생성된 오디오 파일을 재생하지 못했습니다. 다시 [듣기]를 눌러 주세요.");
+                }
               }}
             />
           </div>

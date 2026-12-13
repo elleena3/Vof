@@ -14,10 +14,36 @@ export async function ipc<T>(cmd: string, args?: Record<string, unknown>): Promi
   return invoke<T>(cmd, args);
 }
 
-export function toAssetUrl(localPath: string | null): string | null {
+export function toAssetUrl(localPath: string | null, cacheBust = true): string | null {
   if (!localPath) return null;
+  if (localPath.startsWith("data:") || localPath.startsWith("blob:") || localPath.startsWith("http")) {
+    return localPath;
+  }
   if (!isTauriEnv()) return localPath;
-  return convertFileSrc(localPath);
+  const base = convertFileSrc(localPath);
+  if (!cacheBust) return base;
+  return `${base}${base.includes("?") ? "&" : "?"}t=${Date.now()}`;
+}
+
+export async function resolvePlayableAudioUrl(
+  localPath: string | null,
+  preferredDataUrl?: string | null
+): Promise<string> {
+  if (preferredDataUrl && preferredDataUrl.startsWith("data:audio/")) {
+    return preferredDataUrl;
+  }
+  if (!localPath) return "";
+  if (isTauriEnv()) {
+    try {
+      const dataUrl = await ipc<string>("read_audio_data_url", { filePath: localPath });
+      if (dataUrl.startsWith("data:audio/")) {
+        return dataUrl;
+      }
+    } catch {
+      // fall back to asset protocol
+    }
+  }
+  return toAssetUrl(localPath, true) ?? "";
 }
 
 export async function subscribeAppEvents(handler: (ev: AppEvent) => void): Promise<UnlistenFn> {

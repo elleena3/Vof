@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
+import { open } from "@tauri-apps/plugin-dialog";
 import {
   Play,
   Pause,
@@ -17,19 +18,52 @@ import {
   FileText,
   ShieldCheck,
   FlaskConical,
+  Dices,
+  FolderOpen,
+  Volume2,
 } from "lucide-react";
 import { useAppStore } from "../stores/appStore";
-import { ipc, toAssetUrl } from "../lib/tauri";
+import { ipc, isTauriEnv, resolvePlayableAudioUrl } from "../lib/tauri";
 import type {
   AnchorGenResult,
   EmotionTag,
   ExportMode,
+  GlobalVoiceDto,
   LlmAnalysisSummary,
+  ModelCatalogItem,
   PdfReconvertSummary,
   ProjectDetailsDto,
   ProjectMarkdownDto,
   StudioChunkDto,
+  VoicePresetOption,
 } from "../types/ipc";
+
+const VOICE_STYLE_PRESETS: Array<{ label: string; prompt: string }> = [
+  {
+    label: "차분한 여성 해설자",
+    prompt: "Warm, calm, articulate 30s female audiobook narrator with gentle pacing",
+  },
+  {
+    label: "중후한 남성 낭독자",
+    prompt: "Deep, resonant, composed 40s male storyteller with steady warm voice",
+  },
+  {
+    label: "밝은 20대 여성",
+    prompt: "Bright, clear, lively young 20s woman voice with expressive tone",
+  },
+  {
+    label: "부드러운 젊은 남성",
+    prompt: "Soft, gentle, friendly 20s male voice with natural cadence",
+  },
+  {
+    label: "카리스마 남성",
+    prompt: "Confident, crisp, authoritative adult male voice with strong delivery",
+  },
+  {
+    label: "따뜻한 어르신",
+    prompt: "Kind, warm, gentle elderly storyteller voice with slow soothing rhythm",
+  },
+];
 
 const TARGET_LANGUAGES: Array<{ code: string; label: string }> = [
   { code: "original", label: "원문 언어 그대로 (번역 안 함)" },
@@ -65,6 +99,7 @@ export function WizardPage() {
     chunks,
     setChunks,
     models,
+    setModels,
     buildProgress,
     setBuildProgress,
     activeStageNotice,
@@ -90,6 +125,10 @@ export function WizardPage() {
   const [mergeSource, setMergeSource] = useState("");
   const [mergeTarget, setMergeTarget] = useState("");
   const [promptDrafts, setPromptDrafts] = useState<Record<string, string>>({});
+  const [presetDrafts, setPresetDrafts] = useState<Record<string, string>>({});
+  const [selectedTtsModelId, setSelectedTtsModelId] = useState<string>("");
+  const [activeTtsPresets, setActiveTtsPresets] = useState<VoicePresetOption[]>([]);
+  const [globalVoices, setGlobalVoices] = useState<GlobalVoiceDto[]>([]);
   const [anchorBusyId, setAnchorBusyId] = useState<string | null>(null);
   const [sourceMd, setSourceMd] = useState<ProjectMarkdownDto | null>(null);
   const [showMdPreview, setShowMdPreview] = useState(false);
@@ -104,9 +143,20 @@ export function WizardPage() {
   const rowVirtualizer = useVirtualizer({
     count: chunks.length,
     getScrollElement: () => listParentRef.current,
-    estimateSize: () => 136,
+    getItemKey: (index) => chunks[index]?.chunk_id ?? index,
+    estimateSize: () => 132,
     overscan: 6,
   });
+
+  const installedTtsModels = useMemo(
+    () =>
+      models.filter(
+        (m) =>
+          (m.role === "TtsMain" || m.role === "TtsAnchor") &&
+          m.install_state.kind === "Installed"
+      ),
+    [models]
+  );
 
   const activePid = activeProject?.summary.project_id ?? null;
 
@@ -138,6 +188,39 @@ export function WizardPage() {
       setPdfEngineId(installedVlm.model_id);
     }
   }, [models]);
+
+  useEffect(() => {
+    if (installedTtsModels.length === 0) {
+      setSelectedTtsModelId("");
+      setActiveTtsPresets([]);
+      return;
+    }
+    const def =
+      installedTtsModels.find(
+        (m) => m.install_state.kind === "Installed" && m.install_state.is_default
+      ) ?? installedTtsModels[0];
+    setSelectedTtsModelId((prev) =>
+      installedTtsModels.some((m) => m.model_id === prev) ? prev : def.model_id
+    );
+  }, [installedTtsModels]);
+
+  useEffect(() => {
+    if (!selectedTtsModelId) {
+      setActiveTtsPresets([]);
+      return;
+    }
+    ipc<VoicePresetOption[]>("get_tts_model_voice_presets", { modelId: selectedTtsModelId })
+      .then(setActiveTtsPresets)
+      .catch(() => setActiveTtsPresets([]));
+  }, [selectedTtsModelId]);
+
+  useEffect(() => {
+    if (wizardStep === 3 && isTauriEnv()) {
+      ipc<GlobalVoiceDto[]>("list_global_voices_cmd")
+        .then(setGlobalVoices)
+        .catch(() => {});
+    }
+  }, [wizardStep]);
 
   if (!activeProject) {
     return (
@@ -288,25 +371,107 @@ export function WizardPage() {
     }
   };
 
-  const handleGenerateAnchor = async (canonicalId: string, defaultPrompt: string) => {
+  const selectedTtsModel =
+    installedTtsModels.find((m) => m.model_id === selectedTtsModelId) ??
+    installedTtsModels[0] ??
+    null;
+
+  const handleSwitchActiveTtsModel = async (nextModelId: string) => {
+    setSelectedTtsModelId(nextModelId);
+    const target = installedTtsModels.find((m) => m.model_id === nextModelId);
+    if (!target) return;
+    try {
+      await ipc("set_default_model", { role: target.role, modelId: target.model_id });
+      const refreshed = await ipc<ModelCatalogItem[]>("get_model_catalog");
+      setModels(refreshed);
+      showToast("pass", `목소리 AI 모델을 '${target.display_name}'(으)로 전환했습니다.`);
+    } catch (e) {
+      showToast("warn", String(e));
+    }
+  };
+
+  const handleGenerateAnchor = async (
+    canonicalId: string,
+    defaultPrompt: string,
+    opts?: { presetSlot?: string; seed?: number; modelId?: string }
+  ) => {
     setAnchorBusyId(canonicalId);
     try {
       const voicePrompt = promptDrafts[canonicalId] ?? defaultPrompt;
+      const presetSlot = opts?.presetSlot ?? presetDrafts[canonicalId] ?? undefined;
       const res = await ipc<AnchorGenResult>("generate_character_voice_anchor", {
         projectId,
         canonicalId,
         voicePrompt,
         sampleText: null,
+        modelId: opts?.modelId ?? (selectedTtsModel?.model_id || null),
+        presetSlot: presetSlot || null,
+        seed: opts?.seed ?? null,
       });
       await reloadDetails();
+      const audioUrl = await resolvePlayableAudioUrl(res.anchor_wav_path, res.audio_data_url);
       setNowPlaying({
-        url: toAssetUrl(res.anchor_wav_path) ?? "",
-        label: `기준 목소리 미리듣기 (${res.engine_used})`,
+        url: audioUrl,
+        label: `기준 목소리 미리듣기 (${res.engine_used}${res.preset_slot ? ` · ${res.preset_slot}` : ""})`,
       });
       showToast(
         "pass",
-        `기준 목소리 고정 완료 (${res.engine_used}${res.has_wespeaker_embedding ? " · WeSpeaker 256D 지문 저장" : ""})`
+        `기준 목소리 변경·고정 완료 (${res.engine_used}${
+          res.preset_slot ? ` · ${res.preset_slot}` : ""
+        }${res.has_wespeaker_embedding ? " · WeSpeaker 256D 지문 저장" : ""})`
       );
+    } catch (e) {
+      showToast("error", String(e));
+    } finally {
+      setAnchorBusyId(null);
+    }
+  };
+
+  const handleImportVoiceWav = async (canonicalId: string) => {
+    if (!isTauriEnv()) return;
+    const selected = await open({
+      multiple: false,
+      filters: [{ name: "WAV 오디오 파일", extensions: ["wav"] }],
+    });
+    if (!selected || Array.isArray(selected)) return;
+    setAnchorBusyId(canonicalId);
+    try {
+      const res = await ipc<AnchorGenResult>("import_character_voice_wav", {
+        projectId,
+        canonicalId,
+        sourceWavPath: selected,
+        transcript: promptDrafts[canonicalId] || null,
+      });
+      await reloadDetails();
+      const audioUrl = await resolvePlayableAudioUrl(res.anchor_wav_path, res.audio_data_url);
+      setNowPlaying({
+        url: audioUrl,
+        label: `등록된 참조 목소리 (${res.engine_used})`,
+      });
+      showToast("pass", "사용자 WAV를 기준 목소리로 등록했습니다. Qwen3-TTS 0.6B Base로 복제 낭독할 수 있습니다.");
+    } catch (e) {
+      showToast("error", String(e));
+    } finally {
+      setAnchorBusyId(null);
+    }
+  };
+
+  const handleApplyGlobalVoice = async (canonicalId: string, voiceId: string) => {
+    if (!voiceId) return;
+    setAnchorBusyId(canonicalId);
+    try {
+      const res = await ipc<AnchorGenResult>("apply_global_voice_to_character", {
+        projectId,
+        canonicalId,
+        voiceId,
+      });
+      await reloadDetails();
+      const audioUrl = await resolvePlayableAudioUrl(res.anchor_wav_path, res.audio_data_url);
+      setNowPlaying({
+        url: audioUrl,
+        label: `${res.engine_used}`,
+      });
+      showToast("pass", `${res.engine_used} 완료!`);
     } catch (e) {
       showToast("error", String(e));
     } finally {
@@ -320,6 +485,9 @@ export function WizardPage() {
         projectId,
         canonicalId,
       });
+      ipc<GlobalVoiceDto[]>("list_global_voices_cmd")
+        .then(setGlobalVoices)
+        .catch(() => {});
       showToast("pass", `'${v.display_name}' 목소리를 글로벌 성우 보관함에 저장했습니다.`);
     } catch (e) {
       showToast("error", String(e));
@@ -405,9 +573,9 @@ export function WizardPage() {
     TARGET_LANGUAGES.find((l) => l.code === targetLang)?.label ?? targetLang.toUpperCase();
 
   return (
-    <div className="flex flex-col h-full">
+    <div className="flex flex-col h-full min-h-0 overflow-hidden">
       {/* 56px 5단계 위자드 스텝 바 */}
-      <div className="h-14 min-h-14 px-5 flex items-center justify-between bg-[var(--color-bg-surface)] border-b border-[var(--color-border-subtle)]">
+      <div className="h-14 min-h-14 shrink-0 px-5 flex items-center justify-between bg-[var(--color-bg-surface)] border-b border-[var(--color-border-subtle)]">
         <div className="flex items-center gap-2 overflow-x-auto">
           {STEPS.map((s) => (
             <button
@@ -443,7 +611,7 @@ export function WizardPage() {
       </div>
 
       {/* 단계별 메인 컨텐츠 */}
-      <div className="flex-1 overflow-hidden p-5">
+      <div className="flex-1 min-h-0 overflow-hidden p-5">
         {wizardStep === 1 && (
           <div className="max-w-3xl mx-auto space-y-4 overflow-y-auto h-full pb-6">
             <h2 className="text-lg font-bold">1단계: 책 정보 · 정규화 Markdown(.md) · 번역 언어 설정</h2>
@@ -650,8 +818,8 @@ export function WizardPage() {
         )}
 
         {wizardStep === 2 && (
-          <div className="grid grid-cols-12 gap-4 h-full">
-            <div className="col-span-4 bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] rounded-2xl p-4 flex flex-col gap-3 overflow-y-auto">
+          <div className="grid grid-cols-12 gap-4 h-full min-h-0">
+            <div className="col-span-4 min-h-0 bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] rounded-2xl p-4 flex flex-col gap-3 overflow-y-auto">
               <div className="flex items-center justify-between">
                 <h3 className="font-bold text-sm">
                   {isSubtitleNarration
@@ -811,8 +979,8 @@ export function WizardPage() {
               </button>
             </div>
 
-            <div className="col-span-8 bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] rounded-2xl p-4 flex flex-col">
-              <div className="flex items-center justify-between pb-3">
+            <div className="col-span-8 min-h-0 overflow-hidden bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] rounded-2xl p-4 flex flex-col">
+              <div className="shrink-0 flex items-center justify-between pb-3">
                 <div className="flex items-center gap-2">
                   <button
                     onClick={() => {
@@ -838,12 +1006,17 @@ export function WizardPage() {
                   </button>
                 </div>
               </div>
-              <div ref={listParentRef} className="flex-1 overflow-y-auto">
+              <div
+                ref={listParentRef}
+                className="flex-1 min-h-0 overflow-y-scroll pr-2"
+                style={{ overflowAnchor: "none", scrollbarGutter: "stable" }}
+              >
                 <div
                   style={{ height: `${rowVirtualizer.getTotalSize()}px`, position: "relative" }}
                 >
                   {rowVirtualizer.getVirtualItems().map((vRow) => {
                     const c = chunks[vRow.index];
+                    if (!c) return null;
                     return (
                       <div
                         key={c.chunk_id}
@@ -874,7 +1047,7 @@ export function WizardPage() {
                             </span>
                             {statusBadge(c)}
                           </div>
-                          <p className="text-sm leading-relaxed">{c.display_text}</p>
+                          <p className="text-sm leading-relaxed break-words">{c.display_text}</p>
                         </div>
                       </div>
                     );
@@ -886,77 +1059,281 @@ export function WizardPage() {
         )}
 
         {wizardStep === 3 && (
-          <div className="max-w-4xl mx-auto space-y-5 overflow-y-auto h-full pb-6">
-            <div>
-              <h2 className="text-lg font-bold">
-                {isSubtitleNarration
-                  ? "3단계: 자막 나레이션 해설자 목소리 고정"
-                  : "3단계: 캐릭터 목소리 고정 (앵커 생성 · 성우함 저장)"}
-              </h2>
-              <p className="text-xs text-[var(--color-text-secondary)] mt-1">
-                {isSubtitleNarration
-                  ? "영상 전체를 일관된 톤으로 읽을 해설자 목소리를 설정하고 [기준 목소리 생성·고정]을 눌러 주세요."
-                  : "목소리 분위기를 적고 [기준 목소리 생성]을 누르면 설치된 목소리 AI(Qwen3-TTS VoiceDesign/0.6B 또는 Supertonic 3)로 기준 음성을 만들어 고정합니다."}
-              </p>
+          <div className="max-w-5xl mx-auto space-y-5 overflow-y-auto h-full pb-6 pr-1">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2 className="text-lg font-bold">
+                  {isSubtitleNarration
+                    ? "3단계: 자막 나레이션 해설자 목소리 선택 · 고정"
+                    : "3단계: 캐릭터 목소리 선택 · 변경 · 고정"}
+                </h2>
+                <p className="text-xs text-[var(--color-text-secondary)] mt-1">
+                  다운로드한 로컬 AI 목소리 모델을 선택하고, 캐릭터별 성우 프리셋·목소리 묘사·참조 WAV를 자유롭게 바꿔 바로 들어볼 수 있습니다. (Windows 기계음 제외)
+                </p>
+              </div>
+              <button
+                onClick={() => setTab("models")}
+                className="px-3 py-1.5 rounded-xl bg-[var(--color-bg-surface)] border border-[var(--color-border-strong)] text-xs font-semibold flex items-center gap-1.5 shrink-0"
+              >
+                <Volume2 className="w-3.5 h-3.5 text-[var(--color-accent-500)]" />
+                모델 허브에서 목소리 테스트 · 추가 다운로드 →
+              </button>
             </div>
+
+            {/* 현재 사용할 목소리 AI 모델 선택기 */}
+            {installedTtsModels.length === 0 ? (
+              <div className="p-5 rounded-2xl bg-[var(--color-status-warn)]/10 border border-[var(--color-status-warn)]/40 flex flex-wrap items-center justify-between gap-3">
+                <div className="space-y-1">
+                  <div className="text-sm font-bold text-[var(--color-status-warn)]">
+                    설치된 목소리 AI 모델이 없습니다 (Windows 기본 기계음은 제외되어 있습니다)
+                  </div>
+                  <p className="text-xs text-[var(--color-text-secondary)]">
+                    [모델 허브 → 2. 목소리 AI]에서 <b>Supertonic 3</b>(초고속 10성우 · 210MB) 또는 <b>Qwen3-TTS 1.7B VoiceDesign / CustomVoice</b>를 다운로드해 주세요.
+                  </p>
+                </div>
+                <button
+                  onClick={() => setTab("models")}
+                  className="px-4 py-2 rounded-xl bg-[var(--color-accent-500)] text-[#121316] font-bold text-xs shrink-0"
+                >
+                  모델 허브로 이동 →
+                </button>
+              </div>
+            ) : (
+              <div className="p-4 rounded-2xl bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] flex flex-wrap items-center justify-between gap-3">
+                <div className="space-y-0.5 min-w-[220px]">
+                  <div className="text-xs font-bold flex items-center gap-1.5">
+                    <Sparkles className="w-4 h-4 text-[var(--color-accent-500)]" />
+                    현재 사용할 목소리 AI 모델 (설치됨 {installedTtsModels.length}종)
+                  </div>
+                  <p className="text-[11px] text-[var(--color-text-secondary)]">
+                    {selectedTtsModel?.backend === "crispasr_supertonic"
+                      ? "Supertonic 3: 아래 각 캐릭터 카드에서 10명의 내장 성우(F1~F5 여성 · M1~M5 남성)를 직접 골라 바꿀 수 있습니다."
+                      : selectedTtsModel?.backend === "crispasr_qwen3_customvoice"
+                      ? "Qwen3-TTS CustomVoice: 한국어 Sohee 포함 9명의 내장 성우와 감정 지시를 조합할 수 있습니다."
+                      : selectedTtsModel?.supports_voice_design
+                      ? "Qwen3-TTS VoiceDesign: 목소리 묘사 문장과 [🎲 다른 음색 다시 뽑기]로 원하는 음색을 무제한 창조합니다."
+                      : selectedTtsModel?.supports_cloning
+                      ? "Qwen3-TTS 0.6B Base: [샘플 WAV 등록]이나 VoiceDesign으로 만든 기준 목소리를 그대로 복제해 낭독합니다."
+                      : "선택한 로컬 AI 목소리 모델로 기준 음성을 생성합니다."}
+                  </p>
+                </div>
+                <select
+                  value={selectedTtsModel?.model_id ?? ""}
+                  onChange={(e) => handleSwitchActiveTtsModel(e.target.value)}
+                  className="px-3 py-2 rounded-xl bg-[var(--color-bg-elevated)] border border-[var(--color-border-strong)] text-xs font-bold min-w-[280px]"
+                >
+                  {installedTtsModels.map((m) => (
+                    <option key={m.model_id} value={m.model_id} className="bg-[#1A1C21]">
+                      {m.display_name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               {activeProject.characters.map((ch) => {
-                const draft = promptDrafts[ch.canonical_id] ?? ch.voice_prompt;
+                const draftPrompt = promptDrafts[ch.canonical_id] ?? ch.voice_prompt;
+                const currentPreset =
+                  presetDrafts[ch.canonical_id] ??
+                  (ch.preset_fallback && activeTtsPresets.some((p) => p.id === ch.preset_fallback)
+                    ? ch.preset_fallback
+                    : activeTtsPresets[0]?.id ?? "");
                 const isBusy = anchorBusyId === ch.canonical_id;
+                const hasPresetPicker = activeTtsPresets.length > 0;
+                const isVoiceDesign = Boolean(selectedTtsModel?.supports_voice_design);
+                const isCustomVoice = selectedTtsModel?.backend === "crispasr_qwen3_customvoice";
+                const isCloneBase = Boolean(selectedTtsModel?.supports_cloning);
+
                 return (
                   <div
                     key={ch.canonical_id}
-                    className="p-4 rounded-2xl bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] space-y-2.5"
+                    className="p-4 rounded-2xl bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] space-y-3"
                   >
-                    <div className="flex items-center justify-between">
-                      <span className="font-bold flex items-center gap-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold flex items-center gap-2 min-w-0">
                         <span
-                          className="w-3 h-3 rounded-full"
+                          className="w-3 h-3 rounded-full shrink-0"
                           style={{ backgroundColor: ch.color_hex }}
                         />
-                        {ch.display_name}
+                        <span className="truncate">{ch.display_name}</span>
+                        <span className="text-[11px] font-normal text-[var(--color-text-muted)]">
+                          ({ch.line_count}문장)
+                        </span>
                       </span>
-                      <span className="text-xs px-2 py-0.5 rounded-full bg-[var(--color-status-pass)]/15 text-[var(--color-status-pass)]">
-                        {ch.is_locked ? "🔒 고정됨" : "대기"}
+                      <span className="text-[11px] px-2 py-0.5 rounded-full bg-[var(--color-status-pass)]/15 text-[var(--color-status-pass)] shrink-0">
+                        {ch.is_locked
+                          ? `🔒 고정됨${ch.preset_fallback ? ` · ${ch.preset_fallback}` : ` · #${ch.fixed_seed}`}`
+                          : "대기"}
                       </span>
                     </div>
-                    <input
-                      value={draft}
-                      onChange={(e) =>
-                        setPromptDrafts((prev) => ({ ...prev, [ch.canonical_id]: e.target.value }))
-                      }
-                      placeholder="예: 차분하고 따뜻한 30대 여성 해설자, 느린 호흡"
-                      className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)] text-xs outline-none"
-                    />
-                    <div className="flex flex-wrap gap-2 pt-1">
-                      <button
+
+                    {/* 1) 내장 성우 프리셋 선택기 (Supertonic 3 10성우 / Qwen3 CustomVoice 9성우 / Kokoro) */}
+                    {hasPresetPicker && (
+                      <div className="space-y-1">
+                        <label className="text-[11px] font-bold text-[var(--color-text-secondary)]">
+                          성우 선택 (바꾸고 [이 목소리 적용·듣기]를 누르세요)
+                        </label>
+                        <select
+                          value={currentPreset}
+                          onChange={(e) =>
+                            setPresetDrafts((prev) => ({
+                              ...prev,
+                              [ch.canonical_id]: e.target.value,
+                            }))
+                          }
+                          className="w-full px-2.5 py-2 rounded-lg bg-[var(--color-bg-elevated)] border border-[var(--color-border-strong)] text-xs font-semibold"
+                        >
+                          {activeTtsPresets.map((p) => (
+                            <option key={p.id} value={p.id} className="bg-[#1A1C21]">
+                              {p.label}
+                            </option>
+                          ))}
+                        </select>
+                        {activeTtsPresets.find((p) => p.id === currentPreset) && (
+                          <div className="text-[11px] text-[var(--color-text-muted)]">
+                            {activeTtsPresets.find((p) => p.id === currentPreset)?.description}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {/* 2) 목소리 묘사 입력 (VoiceDesign / CustomVoice 스타일 / Base 앵커 생성용) */}
+                    {(isVoiceDesign || isCustomVoice || isCloneBase || !hasPresetPicker) && (
+                      <div className="space-y-1.5">
+                        <div className="flex flex-wrap gap-1">
+                          {VOICE_STYLE_PRESETS.map((chip) => (
+                            <button
+                              key={chip.label}
+                              type="button"
+                              onClick={() =>
+                                setPromptDrafts((prev) => ({
+                                  ...prev,
+                                  [ch.canonical_id]: chip.prompt,
+                                }))
+                              }
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
+                                draftPrompt === chip.prompt
+                                  ? "bg-[var(--color-accent-500)] text-[#121316] border-[var(--color-accent-500)]"
+                                  : "bg-[var(--color-bg-elevated)] border-[var(--color-border-subtle)] text-[var(--color-text-secondary)]"
+                              }`}
+                            >
+                              {chip.label}
+                            </button>
+                          ))}
+                        </div>
+                        <input
+                          value={draftPrompt}
+                          onChange={(e) =>
+                            setPromptDrafts((prev) => ({
+                              ...prev,
+                              [ch.canonical_id]: e.target.value,
+                            }))
+                          }
+                          placeholder={
+                            isCustomVoice
+                              ? "선택 사항: 감정·톤 지시 (예: 차분하고 따뜻한 어조로)"
+                              : "목소리 분위기 묘사 (예: 차분하고 따뜻한 30대 여성 해설자)"
+                          }
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)] text-xs outline-none"
+                        />
+                      </div>
+                    )}
+
+                    {/* 3) 성우 보관함에서 1클릭 적용 */}
+                    {globalVoices.length > 0 && (
+                      <select
+                        defaultValue=""
                         disabled={isBusy}
-                        onClick={() => handleGenerateAnchor(ch.canonical_id, ch.voice_prompt)}
-                        className="px-3 py-1.5 rounded-lg bg-[var(--color-accent-500)] text-[#121316] text-xs font-bold flex items-center gap-1"
+                        onChange={(e) => {
+                          const vid = e.target.value;
+                          e.target.value = "";
+                          if (vid) handleApplyGlobalVoice(ch.canonical_id, vid);
+                        }}
+                        className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)] text-[11px]"
+                      >
+                        <option value="" className="bg-[#1A1C21]">
+                          🎭 글로벌 성우 보관함에서 목소리 불러와 적용...
+                        </option>
+                        {globalVoices.map((gv) => (
+                          <option key={gv.voice_id} value={gv.voice_id} className="bg-[#1A1C21]">
+                            {gv.display_name} ({gv.gender} · {gv.age_band})
+                          </option>
+                        ))}
+                      </select>
+                    )}
+
+                    <div className="flex flex-wrap gap-1.5 pt-1">
+                      <button
+                        disabled={isBusy || installedTtsModels.length === 0}
+                        onClick={() =>
+                          handleGenerateAnchor(ch.canonical_id, ch.voice_prompt, {
+                            presetSlot: hasPresetPicker ? currentPreset : undefined,
+                          })
+                        }
+                        className="px-3 py-1.5 rounded-lg bg-[var(--color-accent-500)] text-[#121316] text-xs font-bold flex items-center gap-1 disabled:opacity-50"
                       >
                         <Mic className="w-3.5 h-3.5" />
-                        {isBusy ? "생성 중..." : "기준 목소리 생성·고정"}
+                        {isBusy
+                          ? "AI 생성 중..."
+                          : hasPresetPicker
+                          ? "이 목소리 적용·듣기"
+                          : "기준 목소리 생성·고정"}
                       </button>
+
+                      {isVoiceDesign && (
+                        <button
+                          disabled={isBusy}
+                          onClick={() => {
+                            const nextSeed = Math.floor(Math.random() * 90000) + 1000;
+                            handleGenerateAnchor(ch.canonical_id, ch.voice_prompt, {
+                              seed: nextSeed,
+                            });
+                          }}
+                          className="px-2.5 py-1.5 rounded-lg bg-[var(--color-bg-elevated)] hover:bg-[var(--color-border-subtle)] text-xs font-semibold flex items-center gap-1 disabled:opacity-50"
+                          title="새 랜덤 시드로 다른 음색을 다시 생성해 들어봅니다"
+                        >
+                          <Dices className="w-3.5 h-3.5 text-[var(--color-accent-500)]" /> 다른 음색 뽑기
+                        </button>
+                      )}
+
+                      {isCloneBase && (
+                        <button
+                          disabled={isBusy}
+                          onClick={() => handleImportVoiceWav(ch.canonical_id)}
+                          className="px-2.5 py-1.5 rounded-lg bg-[var(--color-bg-elevated)] hover:bg-[var(--color-border-subtle)] text-xs font-semibold flex items-center gap-1 disabled:opacity-50"
+                          title="내 PC의 3~10초 WAV 파일을 등록해 Qwen3-TTS 0.6B로 복제합니다"
+                        >
+                          <FolderOpen className="w-3.5 h-3.5 text-[var(--color-accent-500)]" /> 샘플 WAV 등록
+                        </button>
+                      )}
+
                       {ch.anchor_wav_path && (
                         <button
-                          onClick={() =>
+                          onClick={async () => {
+                            const url = await resolvePlayableAudioUrl(ch.anchor_wav_path);
                             setNowPlaying({
-                              url: toAssetUrl(ch.anchor_wav_path) ?? "",
-                              label: `${ch.display_name} 기준 목소리`,
-                            })
-                          }
-                          className="px-2.5 py-1.5 rounded-lg bg-[var(--color-bg-elevated)] text-xs font-semibold flex items-center gap-1"
+                              url,
+                              label: `${ch.display_name} 기준 목소리${
+                                ch.preset_fallback ? ` (${ch.preset_fallback})` : ""
+                              }`,
+                            });
+                          }}
+                          className="px-2.5 py-1.5 rounded-lg bg-[var(--color-bg-elevated)] hover:bg-[var(--color-border-subtle)] text-xs font-semibold flex items-center gap-1"
                         >
                           <Play className="w-3 h-3 text-[var(--color-accent-500)]" /> 듣기
                         </button>
                       )}
-                      <button
-                        onClick={() => handleSaveGlobalVoice(ch.canonical_id)}
-                        className="px-2.5 py-1.5 rounded-lg bg-[var(--color-bg-elevated)] text-xs flex items-center gap-1"
-                        title="글로벌 성우 보관함에 저장"
-                      >
-                        <BookmarkPlus className="w-3.5 h-3.5" /> 성우함 저장
-                      </button>
+
+                      {ch.anchor_wav_path && (
+                        <button
+                          onClick={() => handleSaveGlobalVoice(ch.canonical_id)}
+                          className="px-2.5 py-1.5 rounded-lg bg-[var(--color-bg-elevated)] hover:bg-[var(--color-border-subtle)] text-xs flex items-center gap-1"
+                          title="글로벌 성우 보관함에 저장"
+                        >
+                          <BookmarkPlus className="w-3.5 h-3.5" /> 성우함 저장
+                        </button>
+                      )}
                     </div>
                   </div>
                 );
@@ -964,14 +1341,16 @@ export function WizardPage() {
             </div>
             <div className="flex flex-wrap gap-3">
               <button
+                disabled={installedTtsModels.length === 0}
                 onClick={() => handleStartBuild(1)}
-                className="px-4 py-2.5 rounded-xl bg-[var(--color-bg-elevated)] border border-[var(--color-border-strong)] text-sm font-bold"
+                className="px-4 py-2.5 rounded-xl bg-[var(--color-bg-elevated)] border border-[var(--color-border-strong)] text-sm font-bold disabled:opacity-50"
               >
                 1챕터만 먼저 제작해보기
               </button>
               <button
+                disabled={installedTtsModels.length === 0}
                 onClick={() => handleStartBuild(null)}
-                className="px-5 py-2.5 rounded-xl bg-[var(--color-accent-500)] text-[#121316] text-sm font-extrabold"
+                className="px-5 py-2.5 rounded-xl bg-[var(--color-accent-500)] text-[#121316] text-sm font-extrabold disabled:opacity-50"
               >
                 전체 오디오북 제작 시작 →
               </button>
@@ -1030,10 +1409,10 @@ export function WizardPage() {
         )}
 
         {wizardStep === 5 && (
-          <div className="grid grid-cols-12 gap-4 h-full">
+          <div className="grid grid-cols-12 gap-4 h-full min-h-0">
             {/* 좌측 스튜디오 편집기 (58%) */}
-            <div className="col-span-7 bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] rounded-2xl p-4 flex flex-col">
-              <div className="flex items-center justify-between pb-3">
+            <div className="col-span-7 min-h-0 overflow-hidden bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] rounded-2xl p-4 flex flex-col">
+              <div className="shrink-0 flex items-center justify-between pb-3">
                 <h3 className="font-bold text-sm">스튜디오 문장 검수 · A/B 재합성</h3>
                 <button
                   onClick={() => {
@@ -1046,7 +1425,7 @@ export function WizardPage() {
                   {onlyFlagged ? "전체 보기" : "▲ 확인 필요만"}
                 </button>
               </div>
-              <div ref={listParentRef} className="flex-1 overflow-y-auto space-y-2.5 pr-1">
+              <div className="flex-1 min-h-0 overflow-y-scroll space-y-2.5 pr-2" style={{ scrollbarGutter: "stable" }}>
                 {chunks.map((c) => {
                   const isEditing = editingChunkId === c.chunk_id;
                   return (
@@ -1151,13 +1530,14 @@ export function WizardPage() {
                         <div className="flex flex-wrap items-center gap-2 pt-1">
                           {c.wav_path && (
                             <button
-                              onClick={() =>
+                              onClick={async () => {
+                                const url = await resolvePlayableAudioUrl(c.wav_path);
                                 setNowPlaying({
-                                  url: toAssetUrl(c.wav_path) ?? "",
+                                  url,
                                   label: `${c.speaker_name} · #${c.seq_idx} (현재)`,
                                   chunkId: c.chunk_id,
-                                })
-                              }
+                                });
+                              }}
                               className="px-2.5 py-1 rounded-lg bg-[var(--color-bg-surface)] text-xs font-semibold flex items-center gap-1"
                             >
                               <Play className="w-3 h-3 text-[var(--color-accent-500)]" /> 듣기
@@ -1166,13 +1546,14 @@ export function WizardPage() {
                           {c.prev_wav_path && (
                             <>
                               <button
-                                onClick={() =>
+                                onClick={async () => {
+                                  const url = await resolvePlayableAudioUrl(c.prev_wav_path);
                                   setNowPlaying({
-                                    url: toAssetUrl(c.prev_wav_path) ?? "",
+                                    url,
                                     label: `${c.speaker_name} · #${c.seq_idx} (수정 전 A)`,
                                     chunkId: c.chunk_id,
-                                  })
-                                }
+                                  });
+                                }}
                                 className="px-2.5 py-1 rounded-lg bg-[var(--color-bg-surface)] text-xs"
                               >
                                 ▶ 수정 전(A)
@@ -1224,7 +1605,7 @@ export function WizardPage() {
             </div>
 
             {/* 우측 4종 목적별 저장 패널 (42%) */}
-            <div className="col-span-5 bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] rounded-2xl p-5 flex flex-col justify-between gap-4">
+            <div className="col-span-5 min-h-0 overflow-y-auto bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] rounded-2xl p-5 flex flex-col justify-between gap-4">
               <div className="space-y-4">
                 <h3 className="font-bold text-base">
                   {isSubtitleNarration

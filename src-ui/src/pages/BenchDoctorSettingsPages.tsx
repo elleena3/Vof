@@ -22,7 +22,7 @@ import {
   BookOpen,
 } from "lucide-react";
 import { useAppStore, FontScaleMode } from "../stores/appStore";
-import { ipc, isTauriEnv, toAssetUrl } from "../lib/tauri";
+import { ipc, isTauriEnv, resolvePlayableAudioUrl } from "../lib/tauri";
 import type {
   AppUpdateInfo,
   BenchReport,
@@ -804,12 +804,13 @@ export function VoiceLibraryPage() {
               </div>
               {v.anchor_wav_path && (
                 <button
-                  onClick={() =>
+                  onClick={async () => {
+                    const url = await resolvePlayableAudioUrl(v.anchor_wav_path);
                     setNowPlaying({
-                      url: toAssetUrl(v.anchor_wav_path) ?? "",
+                      url,
                       label: `${v.display_name} (성우 보관함)`,
-                    })
-                  }
+                    });
+                  }}
                   className="px-2.5 py-1.5 rounded-lg bg-[var(--color-bg-elevated)] text-xs font-semibold flex items-center gap-1 shrink-0"
                 >
                   <Play className="w-3.5 h-3.5 text-[var(--color-accent-500)]" /> 듣기

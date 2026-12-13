@@ -385,6 +385,54 @@
       ]
     },
     {
+      "model_id": "qwen3_17b_customvoice",
+      "display_name": "Qwen3-TTS 1.7B CustomVoice (9명 내장 성우 · 한국어 Sohee · 감정 지시)",
+      "role": "TtsMain",
+      "backend": "crispasr_qwen3_customvoice",
+      "supported_devices": ["cpu", "vulkan", "cuda"],
+      "is_new": true,
+      "is_builtin": false,
+      "min_available_ram_gb": 5.0,
+      "min_vram_gb_for_gpu": 6.0,
+      "requires_nvme": false,
+      "min_free_disk_gb": 3.5,
+      "requires_avx2": false,
+      "default_ctx": 0,
+      "extra_args": ["--backend", "qwen3-tts-1.7b-customvoice"],
+      "ple_relative_path": null,
+      "sample_rate": 24000,
+      "supports_cloning": false,
+      "supports_voice_design": false,
+      "uncensored_verbatim": false,
+      "supported_langs": ["ko", "en", "ja", "zh", "de", "fr", "es", "it", "pt", "ru"],
+      "scores": { "speed": 3, "quality": 5, "ram_burden": 3 },
+      "tags": ["9명 고정 성우", "한국어 Sohee", "감정 지시", "1클릭 변경"],
+      "short_guide": "참조 음성 없이도 한국어 네이티브 여성(Sohee)을 포함한 9명의 고품질 내장 성우를 1클릭으로 골라 감정 지시와 함께 10개국어 낭독합니다 (공용 토크나이저 재사용).",
+      "demo_audio_url": null,
+      "files": [
+        {
+          "relative_path": "tts/qwen3-17b-customvoice/qwen3-tts-12hz-1.7b-customvoice-q8_0.gguf",
+          "role_tag": "talker",
+          "size_bytes": 2040000000,
+          "sha256": "PIN_ON_RELEASE",
+          "urls": [
+            "https://huggingface.co/cstr/qwen3-tts-1.7b-customvoice-GGUF/resolve/main/qwen3-tts-12hz-1.7b-customvoice-q8_0.gguf",
+            "https://hf-mirror.com/cstr/qwen3-tts-1.7b-customvoice-GGUF/resolve/main/qwen3-tts-12hz-1.7b-customvoice-q8_0.gguf"
+          ]
+        },
+        {
+          "relative_path": "tts/qwen3-shared/qwen3-tts-tokenizer-12hz.gguf",
+          "role_tag": "codec",
+          "size_bytes": 380000000,
+          "sha256": "PIN_ON_RELEASE",
+          "urls": [
+            "https://huggingface.co/cstr/qwen3-tts-tokenizer-12hz-GGUF/resolve/main/qwen3-tts-tokenizer-12hz.gguf",
+            "https://hf-mirror.com/cstr/qwen3-tts-tokenizer-12hz-GGUF/resolve/main/qwen3-tts-tokenizer-12hz.gguf"
+          ]
+        }
+      ]
+    },
+    {
       "model_id": "kokoro_82m_en",
       "display_name": "Kokoro 82M (영어 원서·영문 번역 초고속 GGUF)",
       "role": "TtsMain",

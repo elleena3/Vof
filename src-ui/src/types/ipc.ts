@@ -319,10 +319,31 @@ export interface LlmAnalysisSummary {
   fallback_notice: string | null;
 }
 
+export interface VoicePresetOption {
+  id: string;
+  label: string;
+  gender: string;
+  description: string;
+}
+
+export interface VoicePreviewResult {
+  model_id: string;
+  wav_path: string;
+  audio_data_url: string;
+  engine_used: string;
+  active_device: string;
+  preset_used: string | null;
+  elapsed_ms: number;
+  duration_ms: number;
+}
+
 export interface AnchorGenResult {
   canonical_id: string;
   anchor_wav_path: string;
+  audio_data_url?: string | null;
   engine_used: string;
+  preset_slot?: string | null;
+  fixed_seed: number;
   has_wespeaker_embedding: boolean;
 }
 

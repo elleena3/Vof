@@ -253,7 +253,11 @@ export function App() {
             </div>
           )}
 
-          <main className="flex-1 min-w-0 min-h-0 overflow-y-auto relative">
+          <main
+            className={`flex-1 min-w-0 min-h-0 relative ${
+              tab === "wizard" ? "overflow-hidden" : "overflow-y-auto"
+            }`}
+          >
             {tab === "dashboard" && <DashboardPage />}
             {tab === "wizard" && <WizardPage />}
             {tab === "models" && <ModelHubPage />}

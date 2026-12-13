@@ -49,14 +49,15 @@ use ab_parser::{
 use ab_profiler::evaluate_model_compatibility;
 use ab_tts::{
     decode_wav_bytes_to_f32, encode_f32_to_wav_bytes, escalation_params_for_attempt,
-    map_supertonic_voice_preset, split_at_clause_midpoint, BuiltinFallbackTtsEngine,
-    CrispAsrTtsLaunchConfig, CrispAsrTtsServer, SynthRequest, TTSEngine,
+    map_supertonic_voice_preset, presets_for_tts_backend, split_at_clause_midpoint,
+    CrispAsrTtsLaunchConfig, CrispAsrTtsServer, SynthRequest, TTSEngine, VoicePresetOption,
 };
 use ab_verifier::wespeaker::{bytes_to_embedding, embedding_to_bytes, WeSpeakerGuard};
 use ab_verifier::{
     cosine_similarity, evaluate_verification, CrispAsrLaunchConfig, CrispAsrServerHandle,
     VerificationVerdict,
 };
+use base64::Engine as _;
 use chrono::Utc;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
@@ -76,10 +77,89 @@ fn crisp_backend_for_model(spec: &ModelSpec) -> &'static str {
         "crispasr_supertonic" => "supertonic",
         "crispasr_qwen3_tts" => "qwen3-tts",
         "crispasr_qwen3_voicedesign" => "qwen3-tts-1.7b-voicedesign",
+        "crispasr_qwen3_customvoice" => "qwen3-tts-1.7b-customvoice",
         "crispasr_kokoro" => "kokoro",
         "crispasr_qwen3_asr" => "qwen3",
         _ => "cohere_v2",
     }
+}
+
+fn wav_file_to_data_url(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "data:audio/wav;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    ))
+}
+
+/// Qwen3-TTS 0.6B Base 모델은 참조 WAV가 없을 때 기본 보이스팩(qwen3-tts-voice-0.6b-designed.gguf)이 필요함.
+/// 기존 다운로드 완료 상태를 깨지 않기 위해 필요 시 모델 옆에 초경량 공식 Apache-2.0 보이스팩을 자동 확보.
+async fn ensure_qwen3_06b_default_voice_pack(talker_path: &Path) -> Option<PathBuf> {
+    let dir = talker_path.parent()?;
+    let target = dir.join("qwen3-tts-voice-0.6b-designed.gguf");
+    if target.exists() && std::fs::metadata(&target).map(|m| m.len() > 1024).unwrap_or(false) {
+        return Some(target);
+    }
+    let urls = [
+        "https://huggingface.co/cstr/qwen3-tts-voices-GGUF/resolve/main/qwen3-tts-voice-0.6b-designed.gguf",
+        "https://hf-mirror.com/cstr/qwen3-tts-voices-GGUF/resolve/main/qwen3-tts-voice-0.6b-designed.gguf",
+    ];
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .ok()?;
+    for url in urls {
+        if let Ok(resp) = client.get(url).send().await {
+            if resp.status().is_success() {
+                if let Ok(bytes) = resp.bytes().await {
+                    if bytes.len() > 1024 && std::fs::write(&target, &bytes).is_ok() {
+                        return Some(target);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 외부 WAV(사용자 파일 또는 성우 보관함)를 CrispASR --voice-dir 규약(<stem>.wav + <stem>.txt)에 맞게 준비
+fn stage_anchor_into_voice_dir(
+    voices_dir: &Path,
+    source_wav: &Path,
+    transcript: &str,
+    stem: &str,
+) -> anyhow::Result<PathBuf> {
+    std::fs::create_dir_all(voices_dir)?;
+    let safe_stem: String = stem
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    let final_stem = if safe_stem.is_empty() {
+        "voice_ref".to_string()
+    } else {
+        safe_stem
+    };
+    let dest_wav = voices_dir.join(format!("{}.wav", final_stem));
+    if source_wav != dest_wav {
+        let raw = std::fs::read(source_wav)?;
+        let decoded = decode_wav_bytes_to_f32(&raw)?;
+        let pcm_24k = resample_mono(&decoded.samples, decoded.sample_rate, INTERNAL_SAMPLE_RATE)?;
+        write_wav_f32_mono(&dest_wav, &pcm_24k, INTERNAL_SAMPLE_RATE)?;
+    }
+    let clean_tx = if transcript.trim().is_empty() {
+        "안녕하세요, 기준 목소리 샘플입니다."
+    } else {
+        transcript.trim()
+    };
+    std::fs::write(dest_wav.with_extension("txt"), clean_tx)?;
+    Ok(dest_wav)
+}
+
+fn no_tts_model_error_msg() -> String {
+    "설치된 목소리 AI 모델이 없습니다. [모델 허브 → 2. 목소리 AI]에서 Supertonic 3 또는 Qwen3-TTS를 먼저 다운로드해 주세요. (Windows 기본 기계음은 제외되어 있습니다)".to_string()
 }
 
 fn project_effective_lang(conn: &rusqlite::Connection) -> String {
@@ -256,8 +336,23 @@ pub struct LlmAnalysisSummary {
 pub struct AnchorGenResult {
     pub canonical_id: String,
     pub anchor_wav_path: String,
+    pub audio_data_url: Option<String>,
     pub engine_used: String,
+    pub preset_slot: Option<String>,
+    pub fixed_seed: i64,
     pub has_wespeaker_embedding: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VoicePreviewResult {
+    pub model_id: String,
+    pub wav_path: String,
+    pub audio_data_url: String,
+    pub engine_used: String,
+    pub active_device: String,
+    pub preset_used: Option<String>,
+    pub elapsed_ms: u64,
+    pub duration_ms: i64,
 }
 
 // =========================================================================
@@ -1966,8 +2061,224 @@ pub async fn analyze_project_with_llm(
     })
 }
 
-/// Phase 2 실엔진: 3단계 캐릭터 기준 목소리(5~10초 앵커 WAV) 생성 + WeSpeaker 256D 지문 추출 + 잠금
+/// 모델별 내장 성우/음색 프리셋 목록 조회 (모델 허브 테스트 · 3단계 성우 선택기 공용)
 #[tauri::command]
+pub async fn get_tts_model_voice_presets(
+    state: State<'_, AppState>,
+    model_id: String,
+) -> Result<Vec<VoicePresetOption>, String> {
+    let spec = state
+        .find_model_spec(&model_id)
+        .ok_or_else(|| format!("모델 '{}'를 카탈로그에서 찾을 수 없습니다.", model_id))?;
+    let backend = crisp_backend_for_model(&spec);
+    Ok(presets_for_tts_backend(backend))
+}
+
+/// 데이터 폴더 내부 WAV 파일을 data:audio/wav;base64 URL로 안전하게 반환 (WebView2 캐시·경로 우회)
+#[tauri::command]
+pub async fn read_audio_data_url(
+    state: State<'_, AppState>,
+    file_path: String,
+) -> Result<String, String> {
+    let p = PathBuf::from(&file_path);
+    if !p.exists() {
+        return Err(format!("오디오 파일을 찾을 수 없습니다: {}", file_path));
+    }
+    let root = state.current_data_root();
+    let canon_root = std::fs::canonicalize(&root).unwrap_or(root);
+    let canon_p = std::fs::canonicalize(&p).map_err(|e| e.to_string())?;
+    if !canon_p.starts_with(&canon_root) {
+        return Err("보안 정책상 VoxForge 데이터 폴더 외부의 오디오는 직접 읽을 수 없습니다.".into());
+    }
+    wav_file_to_data_url(&canon_p)
+        .ok_or_else(|| "WAV 오디오 파일을 읽지 못했습니다.".to_string())
+}
+
+/// 모델 허브 · 목소리 테스트: 선택한 로컬 AI 목소리 모델로 즉시 샘플 음성을 생성해 들어봅니다 (Windows 기계음 절대 미사용)
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn preview_tts_model_voice(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    model_id: String,
+    text: String,
+    lang: Option<String>,
+    preset_slot: Option<String>,
+    voice_prompt: Option<String>,
+    ref_wav_path: Option<String>,
+    ref_text: Option<String>,
+    seed: Option<i64>,
+    speed_rate: Option<f32>,
+) -> Result<VoicePreviewResult, String> {
+    let spec = state
+        .find_model_spec(&model_id)
+        .ok_or_else(|| format!("모델 '{}'를 찾을 수 없습니다.", model_id))?;
+    if !state.is_model_files_installed(&spec) {
+        return Err(format!(
+            "'{}' 모델이 아직 다운로드되지 않았습니다. 먼저 [다운로드]를 완료해 주세요.",
+            spec.display_name
+        ));
+    }
+    let model_path = state
+        .resolve_primary_model_file(&spec)
+        .ok_or_else(|| format!("'{}' 모델 파일을 디스크에서 찾을 수 없습니다.", spec.display_name))?;
+    let (crisp_gpu, crisp_cpu) = state.resolve_crispasr_binaries();
+    let cpu_bin = crisp_cpu.ok_or_else(|| {
+        "CrispASR 음성 엔진 실행 파일(crispasr.exe)을 찾을 수 없습니다. [모델 허브 → 사양 맞춤 자동 설치 점검]을 눌러 주세요."
+            .to_string()
+    })?;
+
+    let sample_text = if text.trim().is_empty() {
+        "안녕하세요. VoxForge 로컬 AI 목소리 테스트입니다. 자연스럽고 또렷한 음색으로 이야기를 들려드립니다."
+            .to_string()
+    } else {
+        text.trim().to_string()
+    };
+    let eff_lang = lang
+        .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("original"))
+        .unwrap_or_else(|| {
+            if spec.model_id == "kokoro_82m_en" {
+                "en".to_string()
+            } else {
+                "ko".to_string()
+            }
+        });
+
+    let backend = crisp_backend_for_model(&spec).to_string();
+    let previews_dir = state.current_data_root().join("previews");
+    std::fs::create_dir_all(&previews_dir).map_err(|e| e.to_string())?;
+    let voices_dir = previews_dir.join("refs");
+    std::fs::create_dir_all(&voices_dir).map_err(|e| e.to_string())?;
+
+    let mut codec_path = state.resolve_model_file_by_role(&spec, "codec");
+    let mut default_voice_file = state.resolve_model_file_by_role(&spec, "voice_pack");
+    let mut anchor_wav_staged: Option<PathBuf> = None;
+    let mut anchor_tx_used: Option<String> = ref_text.filter(|s| !s.trim().is_empty());
+
+    // Qwen3-TTS 0.6B Base: 사용자 참조 WAV가 있으면 voice_dir에 배치, 없으면 공식 기본 보이스팩 자동 확보
+    if backend == "qwen3-tts" {
+        if let Some(ref_p) = ref_wav_path.filter(|s| !s.trim().is_empty()) {
+            let src = PathBuf::from(&ref_p);
+            if !src.exists() {
+                return Err(format!("선택한 참조 WAV 파일을 찾을 수 없습니다: {}", ref_p));
+            }
+            let tx = anchor_tx_used
+                .clone()
+                .unwrap_or_else(|| "안녕하세요, 기준 목소리 샘플입니다.".to_string());
+            let staged = stage_anchor_into_voice_dir(&voices_dir, &src, &tx, "preview_ref")
+                .map_err(err_str)?;
+            anchor_wav_staged = Some(staged);
+            anchor_tx_used = Some(tx);
+        } else {
+            if default_voice_file.is_none() {
+                default_voice_file = ensure_qwen3_06b_default_voice_pack(&model_path).await;
+            }
+            if default_voice_file.is_none() {
+                return Err(
+                    "Qwen3-TTS 0.6B Base는 목소리 복제 전용 모델입니다. 테스트하려면 [참조 WAV 선택]으로 3~10초 샘플 음성을 고르거나, 인터넷 연결 상태에서 기본 보이스팩 자동 다운로드가 필요합니다."
+                        .into(),
+                );
+            }
+        }
+    }
+    if codec_path.is_none() && backend.contains("qwen3-tts") {
+        let shared = state
+            .current_data_root()
+            .join("models/tts/qwen3-shared/qwen3-tts-tokenizer-12hz.gguf");
+        if shared.exists() {
+            codec_path = Some(shared);
+        }
+    }
+
+    let t0 = std::time::Instant::now();
+    let server = CrispAsrTtsServer::start_adaptive(&CrispAsrTtsLaunchConfig {
+        gpu_binary: crisp_gpu,
+        cpu_binary: cpu_bin,
+        backend: backend.clone(),
+        model_path,
+        codec_path,
+        voice_dir: Some(voices_dir),
+        default_voice_file,
+        default_lang: eff_lang.clone(),
+        threads: state.effective_threads(),
+        try_gpu: state.should_try_gpu(),
+    })
+    .await
+    .map_err(err_str)?;
+
+    if let Some(reason) = &server.fallback_reason {
+        let _ = app.emit(
+            "voxforge-event",
+            AppEvent::ComputeFallbackToCpu {
+                stage: "voice_preview".into(),
+                reason: reason.clone(),
+            },
+        );
+    }
+
+    let eff_seed = seed.unwrap_or_else(|| (Utc::now().timestamp_millis() % 100_000).max(1));
+    let eff_speed = speed_rate.unwrap_or(1.0).clamp(0.6, 1.6);
+    let synth_audio = server
+        .engine()
+        .synthesize(&SynthRequest {
+            text: sample_text,
+            lang: eff_lang,
+            speaker_id: "preview".into(),
+            emotion: EmotionTag::Neutral,
+            anchor_wav_path: anchor_wav_staged,
+            anchor_transcript: anchor_tx_used,
+            preset_slot: preset_slot.clone(),
+            voice_prompt: voice_prompt.clone(),
+            seed: eff_seed,
+            temperature: 0.7,
+            speed_rate: eff_speed,
+        })
+        .await
+        .map_err(err_str)?;
+
+    let pcm_24k =
+        resample_mono(&synth_audio.samples, synth_audio.sample_rate, INTERNAL_SAMPLE_RATE)
+            .map_err(err_str)?;
+    let out_wav = previews_dir.join(format!(
+        "preview_{}_{}.wav",
+        model_id,
+        Utc::now().timestamp_millis()
+    ));
+    let dur_ms = write_wav_f32_mono(&out_wav, &pcm_24k, INTERNAL_SAMPLE_RATE).map_err(err_str)?;
+    let data_url = wav_file_to_data_url(&out_wav)
+        .ok_or_else(|| "생성된 테스트 WAV를 인코딩하지 못했습니다.".to_string())?;
+
+    // 오래된 미리듣기 파일 정리 (최근 20개만 유지)
+    if let Ok(rd) = std::fs::read_dir(&previews_dir) {
+        let mut wavs: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("wav"))
+            .collect();
+        wavs.sort();
+        if wavs.len() > 20 {
+            for old in &wavs[..wavs.len() - 20] {
+                let _ = std::fs::remove_file(old);
+            }
+        }
+    }
+
+    Ok(VoicePreviewResult {
+        model_id,
+        wav_path: out_wav.to_string_lossy().to_string(),
+        audio_data_url: data_url,
+        engine_used: format!("{} ({})", spec.display_name, server.active_device.to_uppercase()),
+        active_device: server.active_device,
+        preset_used: preset_slot,
+        elapsed_ms: t0.elapsed().as_millis() as u64,
+        duration_ms: dur_ms,
+    })
+}
+
+/// Phase 2 실엔진: 3단계 캐릭터 기준 목소리(앵커 WAV) 생성 + 프리셋/시드 저장 + WeSpeaker 256D 지문 추출 + 잠금
+/// Windows 기본 SAPI5 기계음 폴백은 완전히 제외되며, 사용자가 선택한 목소리 AI 모델과 성우 프리셋/묘사를 그대로 반영합니다.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn generate_character_voice_anchor(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1975,6 +2286,9 @@ pub async fn generate_character_voice_anchor(
     canonical_id: String,
     voice_prompt: String,
     sample_text: Option<String>,
+    model_id: Option<String>,
+    preset_slot: Option<String>,
+    seed: Option<i64>,
 ) -> Result<AnchorGenResult, String> {
     let workspace_dir = state.current_data_root().join("workspaces").join(&project_id);
     let voices_dir = workspace_dir.join("voices");
@@ -1996,124 +2310,165 @@ pub async fn generate_character_voice_anchor(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| default_anchor_sample_text(&eff_lang, &char_info.display_name));
 
-    let anchor_spec = state
-        .resolve_installed_model_for_role(ModelRole::TtsAnchor)
-        .await
-        .or(state.resolve_installed_model_for_role(ModelRole::TtsMain).await);
-    let (crisp_gpu, crisp_cpu) = state.resolve_crispasr_binaries();
+    // 사용자가 명시한 model_id → 기본 목소리 AI(TtsMain) 순으로 존중!
+    // 단, Qwen3-TTS 0.6B Base(복제 전용)가 선택됐고 아직 앵커가 없다면 VoiceDesign이 설치된 경우 자동 위임해 앵커를 생성.
+    let requested_spec = if let Some(mid) = model_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        let s = state
+            .find_model_spec(mid)
+            .ok_or_else(|| format!("모델 '{}'를 찾을 수 없습니다.", mid))?;
+        if !state.is_model_files_installed(&s) {
+            return Err(format!(
+                "'{}' 모델이 설치되어 있지 않습니다. [모델 허브]에서 먼저 다운로드해 주세요.",
+                s.display_name
+            ));
+        }
+        Some(s)
+    } else {
+        state.resolve_installed_model_for_role(ModelRole::TtsMain).await
+    };
 
-    let (synth_audio, engine_used) = if let (Some(spec), Some(cpu_bin)) = (anchor_spec, crisp_cpu) {
-        if let Some(model_path) = state.resolve_primary_model_file(&spec) {
-            let backend = crisp_backend_for_model(&spec).to_string();
-            let codec_path = state.resolve_model_file_by_role(&spec, "codec");
-            let voice_pack = state.resolve_model_file_by_role(&spec, "voice_pack");
-            match CrispAsrTtsServer::start_adaptive(&CrispAsrTtsLaunchConfig {
-                gpu_binary: crisp_gpu,
-                cpu_binary: cpu_bin,
-                backend: backend.clone(),
-                model_path,
-                codec_path,
-                voice_dir: Some(voices_dir.clone()),
-                default_voice_file: voice_pack,
-                default_lang: eff_lang.clone(),
-                threads: state.effective_threads(),
-                try_gpu: state.should_try_gpu(),
-            })
-            .await
-            {
-                Ok(server) => {
-                    if let Some(reason) = &server.fallback_reason {
-                        let _ = app.emit(
-                            "voxforge-event",
-                            AppEvent::ComputeFallbackToCpu {
-                                stage: "voice_anchor".into(),
-                                reason: reason.clone(),
-                            },
-                        );
-                    }
-                    let preset = map_supertonic_voice_preset(
-                        &char_info.gender,
-                        &char_info.age_band,
-                        char_info.fixed_seed.unsigned_abs() as usize,
-                    );
-                    let eng = server.engine();
-                    let audio = eng
-                        .synthesize(&SynthRequest {
-                            text: ref_text.clone(),
-                            lang: eff_lang.clone(),
-                            speaker_id: canonical_id.clone(),
-                            emotion: EmotionTag::Neutral,
-                            anchor_wav_path: None,
-                            anchor_transcript: None,
-                            preset_slot: Some(preset),
-                            voice_prompt: Some(voice_prompt.clone()),
-                            seed: char_info.fixed_seed,
-                            temperature: 0.7,
-                            speed_rate: 1.0,
-                        })
-                        .await
-                        .map_err(err_str)?;
-                    (audio, format!("{} ({})", spec.display_name, server.active_device))
-                }
-                Err(e) => {
-                    tracing::warn!("실 TTS 앵커 서버 기동 실패 → 내장 폴백: {}", e);
-                    let audio = BuiltinFallbackTtsEngine
-                        .synthesize(&SynthRequest {
-                            text: ref_text.clone(),
-                            lang: eff_lang.clone(),
-                            speaker_id: canonical_id.clone(),
-                            emotion: EmotionTag::Neutral,
-                            anchor_wav_path: None,
-                            anchor_transcript: None,
-                            preset_slot: None,
-                            voice_prompt: Some(voice_prompt.clone()),
-                            seed: char_info.fixed_seed,
-                            temperature: 0.7,
-                            speed_rate: 1.0,
-                        })
-                        .await
-                        .map_err(err_str)?;
-                    (audio, "내장 기본 보이스 (폴백)".into())
+    let mut chosen_spec = requested_spec.ok_or_else(no_tts_model_error_msg)?;
+    let mut delegated_note = String::new();
+    if chosen_spec.backend == "crispasr_qwen3_tts" {
+        // 0.6B Base로 새 목소리를 창조하려는 경우 VoiceDesign이 있으면 우선 사용해 앵커 생성
+        let existing_anchor = PathBuf::from(&char_info.anchor_wav_path);
+        if !existing_anchor.exists() || !voice_prompt.trim().is_empty() {
+            if let Some(vd) = state.resolve_installed_model_for_role(ModelRole::TtsAnchor).await {
+                if vd.supports_voice_design {
+                    chosen_spec = vd;
+                    delegated_note = " → 0.6B Base 복제용 앵커 생성".to_string();
                 }
             }
-        } else {
-            let audio = BuiltinFallbackTtsEngine
-                .synthesize(&SynthRequest {
-                    text: ref_text.clone(),
-                    lang: eff_lang.clone(),
-                    speaker_id: canonical_id.clone(),
-                    emotion: EmotionTag::Neutral,
-                    anchor_wav_path: None,
-                    anchor_transcript: None,
-                    preset_slot: None,
-                    voice_prompt: Some(voice_prompt.clone()),
-                    seed: char_info.fixed_seed,
-                    temperature: 0.7,
-                    speed_rate: 1.0,
-                })
-                .await
-                .map_err(err_str)?;
-            (audio, "내장 기본 보이스".into())
         }
+    }
+
+    let (crisp_gpu, crisp_cpu) = state.resolve_crispasr_binaries();
+    let cpu_bin = crisp_cpu.ok_or_else(|| {
+        "CrispASR 음성 엔진(crispasr.exe)을 찾을 수 없습니다. [모델 허브 → 사양 맞춤 자동 설치 점검]을 실행해 주세요."
+            .to_string()
+    })?;
+    let model_path = state
+        .resolve_primary_model_file(&chosen_spec)
+        .ok_or_else(|| format!("'{}' 모델 파일을 찾을 수 없습니다.", chosen_spec.display_name))?;
+
+    let backend = crisp_backend_for_model(&chosen_spec).to_string();
+    let mut codec_path = state.resolve_model_file_by_role(&chosen_spec, "codec");
+    let mut voice_pack = state.resolve_model_file_by_role(&chosen_spec, "voice_pack");
+    if codec_path.is_none() && backend.contains("qwen3-tts") {
+        let shared = state
+            .current_data_root()
+            .join("models/tts/qwen3-shared/qwen3-tts-tokenizer-12hz.gguf");
+        if shared.exists() {
+            codec_path = Some(shared);
+        }
+    }
+
+    let eff_seed = seed.unwrap_or(char_info.fixed_seed);
+    let eff_preset = preset_slot
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| char_info.preset_fallback.clone())
+        .or_else(|| {
+            if backend == "supertonic" {
+                Some(map_supertonic_voice_preset(
+                    &char_info.gender,
+                    &char_info.age_band,
+                    eff_seed.unsigned_abs() as usize,
+                ))
+            } else if backend.contains("customvoice") {
+                Some(if eff_lang == "ko" { "sohee" } else { "ryan" }.to_string())
+            } else {
+                None
+            }
+        });
+
+    let mut staged_ref_wav: Option<PathBuf> = None;
+    if backend == "qwen3-tts" {
+        let existing = PathBuf::from(&char_info.anchor_wav_path);
+        if existing.exists() {
+            let tx = if char_info.anchor_transcript.trim().is_empty() {
+                ref_text.clone()
+            } else {
+                char_info.anchor_transcript.clone()
+            };
+            staged_ref_wav = stage_anchor_into_voice_dir(
+                &voices_dir,
+                &existing,
+                &tx,
+                &format!("{}_ref", canonical_id),
+            )
+            .ok();
+        } else {
+            if voice_pack.is_none() {
+                voice_pack = ensure_qwen3_06b_default_voice_pack(&model_path).await;
+            }
+            if voice_pack.is_none() {
+                return Err(
+                    "Qwen3-TTS 0.6B Base는 참조 음성 복제 모델입니다. [샘플 WAV 등록]으로 목소리 파일을 지정하거나, 상단에서 Supertonic 3 / Qwen3-TTS 1.7B VoiceDesign을 선택해 기준 목소리를 먼저 만들어 주세요."
+                        .into(),
+                );
+            }
+        }
+    }
+
+    let eff_prompt = if voice_prompt.trim().is_empty() {
+        fallback_voice_prompt_for_character(&char_info)
     } else {
-        let audio = BuiltinFallbackTtsEngine
-            .synthesize(&SynthRequest {
-                text: ref_text.clone(),
-                lang: eff_lang.clone(),
-                speaker_id: canonical_id.clone(),
-                emotion: EmotionTag::Neutral,
-                anchor_wav_path: None,
-                anchor_transcript: None,
-                preset_slot: None,
-                voice_prompt: Some(voice_prompt.clone()),
-                seed: char_info.fixed_seed,
-                temperature: 0.7,
-                speed_rate: 1.0,
-            })
-            .await
-            .map_err(err_str)?;
-        (audio, "내장 기본 보이스 (모델 미설치)".into())
+        voice_prompt.trim().to_string()
     };
+
+    let server = CrispAsrTtsServer::start_adaptive(&CrispAsrTtsLaunchConfig {
+        gpu_binary: crisp_gpu,
+        cpu_binary: cpu_bin,
+        backend: backend.clone(),
+        model_path,
+        codec_path,
+        voice_dir: Some(voices_dir.clone()),
+        default_voice_file: voice_pack,
+        default_lang: eff_lang.clone(),
+        threads: state.effective_threads(),
+        try_gpu: state.should_try_gpu(),
+    })
+    .await
+    .map_err(err_str)?;
+
+    if let Some(reason) = &server.fallback_reason {
+        let _ = app.emit(
+            "voxforge-event",
+            AppEvent::ComputeFallbackToCpu {
+                stage: "voice_anchor".into(),
+                reason: reason.clone(),
+            },
+        );
+    }
+
+    let synth_audio = server
+        .engine()
+        .synthesize(&SynthRequest {
+            text: ref_text.clone(),
+            lang: eff_lang.clone(),
+            speaker_id: canonical_id.clone(),
+            emotion: EmotionTag::Neutral,
+            anchor_wav_path: staged_ref_wav,
+            anchor_transcript: if char_info.anchor_transcript.trim().is_empty() {
+                None
+            } else {
+                Some(char_info.anchor_transcript.clone())
+            },
+            preset_slot: eff_preset.clone(),
+            voice_prompt: Some(eff_prompt.clone()),
+            seed: eff_seed,
+            temperature: 0.7,
+            speed_rate: 1.0,
+        })
+        .await
+        .map_err(err_str)?;
+
+    let engine_used = format!(
+        "{} ({}){}",
+        chosen_spec.display_name,
+        server.active_device.to_uppercase(),
+        delegated_note
+    );
 
     let pcm_24k =
         resample_mono(&synth_audio.samples, synth_audio.sample_rate, INTERNAL_SAMPLE_RATE)
@@ -2146,14 +2501,26 @@ pub async fn generate_character_voice_anchor(
     }
 
     let wav_str = anchor_wav.to_string_lossy().to_string();
+    let audio_data_url = wav_file_to_data_url(&anchor_wav);
     {
         let conn = pdb.conn.lock().await;
         conn.execute(
             "UPDATE characters
              SET voice_prompt = ?1, anchor_wav_path = ?2, anchor_transcript = ?3,
-                 anchor_embedding = COALESCE(?4, anchor_embedding), is_locked = 1
-             WHERE canonical_id = ?5",
-            params![voice_prompt, wav_str, ref_text, emb_bytes, canonical_id],
+                 anchor_embedding = COALESCE(?4, anchor_embedding),
+                 preset_fallback = COALESCE(?5, preset_fallback),
+                 fixed_seed = ?6,
+                 is_locked = 1
+             WHERE canonical_id = ?7",
+            params![
+                eff_prompt,
+                wav_str,
+                ref_text,
+                emb_bytes,
+                eff_preset,
+                eff_seed,
+                canonical_id
+            ],
         )
         .map_err(|e| e.to_string())?;
     }
@@ -2161,8 +2528,176 @@ pub async fn generate_character_voice_anchor(
     Ok(AnchorGenResult {
         canonical_id,
         anchor_wav_path: wav_str,
+        audio_data_url,
         engine_used,
+        preset_slot: eff_preset,
+        fixed_seed: eff_seed,
         has_wespeaker_embedding: emb_bytes.is_some(),
+    })
+}
+
+/// 3단계: 사용자의 로컬 WAV 파일을 캐릭터 기준 목소리(클로닝 앵커)로 직접 등록
+#[tauri::command]
+pub async fn import_character_voice_wav(
+    state: State<'_, AppState>,
+    project_id: String,
+    canonical_id: String,
+    source_wav_path: String,
+    transcript: Option<String>,
+) -> Result<AnchorGenResult, String> {
+    let src = PathBuf::from(&source_wav_path);
+    if !src.exists() {
+        return Err(format!("선택한 WAV 파일을 찾을 수 없습니다: {}", source_wav_path));
+    }
+    let workspace_dir = state.current_data_root().join("workspaces").join(&project_id);
+    let voices_dir = workspace_dir.join("voices");
+    let pdb = DbHandle::open_project(&workspace_dir.join("project.sqlite")).map_err(err_str)?;
+
+    let char_info = {
+        let conn = pdb.conn.lock().await;
+        list_characters(&conn)
+            .map_err(err_str)?
+            .into_iter()
+            .find(|c| c.canonical_id == canonical_id)
+            .ok_or_else(|| format!("캐릭터 '{}'를 찾을 수 없습니다.", canonical_id))?
+    };
+
+    let ref_text = transcript
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "안녕하세요, 이 목소리로 이야기를 들려드리겠습니다.".to_string());
+
+    let anchor_wav = stage_anchor_into_voice_dir(
+        &voices_dir,
+        &src,
+        &ref_text,
+        &format!("{}_neutral", canonical_id),
+    )
+    .map_err(err_str)?;
+
+    let raw = std::fs::read(&anchor_wav).map_err(|e| e.to_string())?;
+    let decoded = decode_wav_bytes_to_f32(&raw).map_err(err_str)?;
+    let pcm_16k =
+        resample_mono(&decoded.samples, decoded.sample_rate, VERIFIER_SAMPLE_RATE).map_err(err_str)?;
+
+    let has_avx2 = state.system_profile.read().unwrap().has_avx2;
+    let mut emb_bytes: Option<Vec<u8>> = None;
+    if has_avx2 {
+        if let Some(ws_spec) = state
+            .resolve_installed_model_for_role(ModelRole::SpeakerGuard)
+            .await
+        {
+            if let Some(ws_path) = state.resolve_primary_model_file(&ws_spec) {
+                let ort_dir = state.resolve_ort_runtime_dir();
+                if let Ok(mut guard) = WeSpeakerGuard::load(&ws_path, &ort_dir, has_avx2) {
+                    if let Ok(emb) = guard.extract_embedding(&pcm_16k) {
+                        emb_bytes = Some(embedding_to_bytes(&emb));
+                    }
+                }
+            }
+        }
+    }
+
+    let wav_str = anchor_wav.to_string_lossy().to_string();
+    let audio_data_url = wav_file_to_data_url(&anchor_wav);
+    {
+        let conn = pdb.conn.lock().await;
+        conn.execute(
+            "UPDATE characters
+             SET anchor_wav_path = ?1, anchor_transcript = ?2,
+                 anchor_embedding = COALESCE(?3, anchor_embedding), is_locked = 1
+             WHERE canonical_id = ?4",
+            params![wav_str, ref_text, emb_bytes, canonical_id],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+
+    Ok(AnchorGenResult {
+        canonical_id,
+        anchor_wav_path: wav_str,
+        audio_data_url,
+        engine_used: "사용자 참조 WAV (Qwen3-TTS 0.6B 복제용)".into(),
+        preset_slot: char_info.preset_fallback,
+        fixed_seed: char_info.fixed_seed,
+        has_wespeaker_embedding: emb_bytes.is_some(),
+    })
+}
+
+/// 3단계: 글로벌 성우 보관함에 저장된 목소리를 현재 프로젝트 캐릭터에 1클릭 적용
+#[tauri::command]
+pub async fn apply_global_voice_to_character(
+    state: State<'_, AppState>,
+    project_id: String,
+    canonical_id: String,
+    voice_id: String,
+) -> Result<AnchorGenResult, String> {
+    let (gv, emb_blob): (GlobalVoiceDto, Option<Vec<u8>>) = {
+        let conn = state.global_db.conn.lock().await;
+        let gv = list_global_voices(&conn)
+            .map_err(err_str)?
+            .into_iter()
+            .find(|v| v.voice_id == voice_id)
+            .ok_or_else(|| "글로벌 성우 보관함에서 해당 목소리를 찾을 수 없습니다.".to_string())?;
+        let blob: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT anchor_embedding FROM global_voices WHERE voice_id = ?1",
+                params![voice_id],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten();
+        (gv, blob)
+    };
+
+    let workspace_dir = state.current_data_root().join("workspaces").join(&project_id);
+    let voices_dir = workspace_dir.join("voices");
+    let pdb = DbHandle::open_project(&workspace_dir.join("project.sqlite")).map_err(err_str)?;
+
+    let src = PathBuf::from(&gv.anchor_wav_path);
+    if !src.exists() {
+        return Err("보관함에 저장된 원본 WAV 파일을 찾을 수 없습니다.".into());
+    }
+    let anchor_wav = stage_anchor_into_voice_dir(
+        &voices_dir,
+        &src,
+        &gv.anchor_transcript,
+        &format!("{}_neutral", canonical_id),
+    )
+    .map_err(err_str)?;
+
+    let wav_str = anchor_wav.to_string_lossy().to_string();
+    let audio_data_url = wav_file_to_data_url(&anchor_wav);
+    let fixed_seed = {
+        let conn = pdb.conn.lock().await;
+        conn.execute(
+            "UPDATE characters
+             SET voice_prompt = ?1, anchor_wav_path = ?2, anchor_transcript = ?3,
+                 anchor_embedding = COALESCE(?4, anchor_embedding), is_locked = 1
+             WHERE canonical_id = ?5",
+            params![
+                gv.voice_prompt,
+                wav_str,
+                gv.anchor_transcript,
+                emb_blob,
+                canonical_id
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT fixed_seed FROM characters WHERE canonical_id = ?1",
+            params![canonical_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(42)
+    };
+
+    Ok(AnchorGenResult {
+        canonical_id,
+        anchor_wav_path: wav_str,
+        audio_data_url,
+        engine_used: format!("성우 보관함 적용 ({})", gv.display_name),
+        preset_slot: None,
+        fixed_seed,
+        has_wespeaker_embedding: emb_blob.as_ref().map(|b| !b.is_empty()).unwrap_or(false),
     })
 }
 
@@ -2395,72 +2930,113 @@ pub async fn start_build_pipeline(
     let try_gpu = state.should_try_gpu();
     let (crisp_gpu, crisp_cpu) = state.resolve_crispasr_binaries();
 
-    // 1. 실 TTS 서버 기동 시도 (설치된 TTS 모델 존재 시 — VoiceDesign 단독 낭독 포함)
-    let tts_spec = state.resolve_installed_model_for_role(ModelRole::TtsMain).await;
+    // 1. 실 TTS AI 서버 기동 (Windows 기본 기계음 폴백 완전 제외 — 설치된 로컬 AI 목소리 모델 필수)
+    let tts_spec = match state.resolve_installed_model_for_role(ModelRole::TtsMain).await {
+        Some(spec) => spec,
+        None => {
+            state.set_busy(false);
+            return Err(no_tts_model_error_msg());
+        }
+    };
     let asr_spec = state.resolve_installed_model_for_role(ModelRole::AsrVerifier).await;
     let ws_spec = state.resolve_installed_model_for_role(ModelRole::SpeakerGuard).await;
 
-    let mut live_tts_server: Option<CrispAsrTtsServer> = None;
-    let mut tts_engine_label = "내장 기본 보이스".to_string();
-    let mut is_live_tts = false;
-
-    if let (Some(spec), Some(cpu_bin)) = (&tts_spec, &crisp_cpu) {
-        if let Some(model_path) = state.resolve_primary_model_file(spec) {
-            let backend = crisp_backend_for_model(spec).to_string();
-            let _ = app.emit(
-                "voxforge-event",
-                AppEvent::StageSwitched {
-                    stage: "tts_synthesis".into(),
-                    model_id: spec.model_id.clone(),
-                },
-            );
-            match CrispAsrTtsServer::start_adaptive(&CrispAsrTtsLaunchConfig {
-                gpu_binary: crisp_gpu.clone(),
-                cpu_binary: cpu_bin.clone(),
-                backend,
-                model_path,
-                codec_path: state.resolve_model_file_by_role(spec, "codec"),
-                voice_dir: Some(voices_dir.clone()),
-                default_voice_file: state.resolve_model_file_by_role(spec, "voice_pack"),
-                default_lang: project_lang.clone(),
-                threads,
-                try_gpu,
-            })
-            .await
-            {
-                Ok(srv) => {
-                    if let Some(reason) = &srv.fallback_reason {
-                        let _ = app.emit(
-                            "voxforge-event",
-                            AppEvent::ComputeFallbackToCpu {
-                                stage: "tts_synthesis".into(),
-                                reason: reason.clone(),
-                            },
-                        );
-                    }
-                    tts_engine_label = format!("{} ({})", spec.display_name, srv.active_device);
-                    live_tts_server = Some(srv);
-                    is_live_tts = true;
-                }
-                Err(e) => {
-                    let _ = app.emit(
-                        "voxforge-event",
-                        AppEvent::ComputeFallbackToCpu {
-                            stage: "tts_synthesis".into(),
-                            reason: format!("실 TTS 서버 시작 실패 → 내장 보이스 폴백 ({})", e),
-                        },
+    let cpu_bin = match crisp_cpu.clone() {
+        Some(bin) => bin,
+        None => {
+            state.set_busy(false);
+            return Err("CrispASR 음성 엔진(crispasr.exe)을 찾을 수 없습니다. [모델 허브 → 사양 맞춤 자동 설치 점검]을 눌러 주세요.".into());
+        }
+    };
+    let model_path = match state.resolve_primary_model_file(&tts_spec) {
+        Some(p) => p,
+        None => {
+            state.set_busy(false);
+            return Err(format!("'{}' 모델 파일을 찾을 수 없습니다. [모델 허브]에서 다시 확인해 주세요.", tts_spec.display_name));
+        }
+    };
+    let backend = crisp_backend_for_model(&tts_spec).to_string();
+    let mut codec_path = state.resolve_model_file_by_role(&tts_spec, "codec");
+    if codec_path.is_none() && backend.contains("qwen3-tts") {
+        let shared = state
+            .current_data_root()
+            .join("models/tts/qwen3-shared/qwen3-tts-tokenizer-12hz.gguf");
+        if shared.exists() {
+            codec_path = Some(shared);
+        }
+    }
+    let mut default_voice_file = state.resolve_model_file_by_role(&tts_spec, "voice_pack");
+    if backend == "qwen3-tts" {
+        // 캐릭터 앵커 WAV 중 voices_dir 외부 경로가 있다면 voice_dir 규약으로 복사 준비
+        for (_, ch) in char_map.values() {
+            if !ch.anchor_wav_path.is_empty() {
+                let p = PathBuf::from(&ch.anchor_wav_path);
+                if p.exists() && p.parent() != Some(voices_dir.as_path()) {
+                    let _ = stage_anchor_into_voice_dir(
+                        &voices_dir,
+                        &p,
+                        &ch.anchor_transcript,
+                        &format!("{}_neutral", ch.canonical_id),
                     );
                 }
             }
         }
+        if default_voice_file.is_none() {
+            default_voice_file = ensure_qwen3_06b_default_voice_pack(&model_path).await;
+        }
     }
+
+    let _ = app.emit(
+        "voxforge-event",
+        AppEvent::StageSwitched {
+            stage: "tts_synthesis".into(),
+            model_id: tts_spec.model_id.clone(),
+        },
+    );
+
+    let srv = match CrispAsrTtsServer::start_adaptive(&CrispAsrTtsLaunchConfig {
+        gpu_binary: crisp_gpu.clone(),
+        cpu_binary: cpu_bin,
+        backend,
+        model_path,
+        codec_path,
+        voice_dir: Some(voices_dir.clone()),
+        default_voice_file,
+        default_lang: project_lang.clone(),
+        threads,
+        try_gpu,
+    })
+    .await
+    {
+        Ok(srv) => srv,
+        Err(e) => {
+            state.set_busy(false);
+            return Err(format!(
+                "로컬 목소리 AI({}) 시작에 실패했습니다: {}",
+                tts_spec.display_name,
+                err_str(e)
+            ));
+        }
+    };
+
+    if let Some(reason) = &srv.fallback_reason {
+        let _ = app.emit(
+            "voxforge-event",
+            AppEvent::ComputeFallbackToCpu {
+                stage: "tts_synthesis".into(),
+                reason: reason.clone(),
+            },
+        );
+    }
+    let tts_engine_label = format!("{} ({})", tts_spec.display_name, srv.active_device.to_uppercase());
+    let live_tts_server: Option<CrispAsrTtsServer> = Some(srv);
+    let is_live_tts = true;
 
     // SplitPipeline 또는 초경량 Supertonic이면 ASR/WeSpeaker를 합성 루프 중 동시 실행 (에스컬레이션 재시도 즉시 작동)
     // StrictExclusive + 무거운 모델이면 Stage A 완료 후 TTS 서버를 내려 RAM 회수 뒤 Stage B 실행
     let run_inline_verify = profile.pipeline_mode == PipelineMode::SplitPipeline
-        || tts_spec
-            .as_ref()
-            .map_or(true, |s| s.model_id == "supertonic3_onnx" || s.model_id == "kokoro_82m_en");
+        || tts_spec.model_id == "supertonic3_onnx"
+        || tts_spec.model_id == "kokoro_82m_en";
 
     let mut inline_asr: Option<CrispAsrServerHandle> = None;
     let mut wespeaker: Option<WeSpeakerGuard> = None;
@@ -2627,21 +3203,7 @@ pub async fn start_build_pipeline(
                     .await
                 }
             } else {
-                BuiltinFallbackTtsEngine
-                    .synthesize(&SynthRequest {
-                        text: chunk.tts_input_text.clone(),
-                        lang: chunk.lang.clone(),
-                        speaker_id: chunk.speaker_id.clone(),
-                        emotion: chunk.emotion,
-                        anchor_wav_path: None,
-                        anchor_transcript: None,
-                        preset_slot: preset_slot.clone(),
-                        voice_prompt: None,
-                        seed: esc.seed,
-                        temperature: esc.temperature,
-                        speed_rate: chunk.speed_rate as f32,
-                    })
-                    .await
+                Err(anyhow::anyhow!("로컬 목소리 AI 서버가 활성화되어 있지 않습니다."))
             };
 
             let synth = match synth_res {
@@ -2649,25 +3211,18 @@ pub async fn start_build_pipeline(
                 Err(e) => {
                     tracing::warn!("문장 {} 합성 실패 (시도 {}): {}", chunk.chunk_id, attempt, e);
                     if attempt + 1 == max_attempts {
-                        BuiltinFallbackTtsEngine
-                            .synthesize(&SynthRequest {
-                                text: chunk.tts_input_text.clone(),
-                                lang: chunk.lang.clone(),
-                                speaker_id: chunk.speaker_id.clone(),
-                                emotion: chunk.emotion,
-                                anchor_wav_path: None,
-                                anchor_transcript: None,
-                                preset_slot: None,
-                                voice_prompt: None,
-                                seed: esc.seed,
-                                temperature: esc.temperature,
-                                speed_rate: chunk.speed_rate as f32,
-                            })
-                            .await
-                            .map_err(|e| {
-                                state.set_busy(false);
+                        if completed == 0 {
+                            state.set_busy(false);
+                            return Err(format!(
+                                "로컬 목소리 AI({}) 합성에 실패했습니다: {}",
+                                tts_spec.display_name,
                                 err_str(e)
-                            })?
+                            ));
+                        }
+                        best_status = ChunkStatus::NeedsManualFix;
+                        best_reason = Some(format!("AI 음성 합성 실패: {}", e));
+                        best_pcm_24k = Some(vec![0.0f32; (INTERNAL_SAMPLE_RATE / 4) as usize]);
+                        break;
                     } else {
                         continue;
                     }
@@ -3135,46 +3690,49 @@ pub async fn resynth_single_chunk(
         speed_rate: input.speed_rate as f32,
     };
 
-    let tts_spec = state.resolve_installed_model_for_role(ModelRole::TtsMain).await;
+    let spec = state
+        .resolve_installed_model_for_role(ModelRole::TtsMain)
+        .await
+        .ok_or_else(no_tts_model_error_msg)?;
     let (crisp_gpu, crisp_cpu) = state.resolve_crispasr_binaries();
-    let synth = if let (Some(spec), Some(cpu_bin)) = (tts_spec, crisp_cpu) {
-        if let Some(model_path) = state.resolve_primary_model_file(&spec) {
-            match CrispAsrTtsServer::start_adaptive(&CrispAsrTtsLaunchConfig {
-                gpu_binary: crisp_gpu,
-                cpu_binary: cpu_bin,
-                backend: crisp_backend_for_model(&spec).to_string(),
-                model_path,
-                codec_path: state.resolve_model_file_by_role(&spec, "codec"),
-                voice_dir: Some(voices_dir),
-                default_voice_file: state.resolve_model_file_by_role(&spec, "voice_pack"),
-                default_lang: chunk_lang.clone(),
-                threads: state.effective_threads(),
-                try_gpu: state.should_try_gpu(),
-            })
-            .await
-            {
-                Ok(srv) => srv
-                    .engine()
-                    .synthesize(&req)
-                    .await
-                    .map_err(err_str)?,
-                Err(_) => BuiltinFallbackTtsEngine
-                    .synthesize(&req)
-                    .await
-                    .map_err(err_str)?,
-            }
-        } else {
-            BuiltinFallbackTtsEngine
-                .synthesize(&req)
-                .await
-                .map_err(err_str)?
+    let cpu_bin = crisp_cpu.ok_or_else(|| {
+        "CrispASR 음성 엔진(crispasr.exe)을 찾을 수 없습니다. [모델 허브 → 사양 맞춤 자동 설치 점검]을 눌러 주세요."
+            .to_string()
+    })?;
+    let model_path = state
+        .resolve_primary_model_file(&spec)
+        .ok_or_else(|| format!("'{}' 모델 파일을 찾을 수 없습니다.", spec.display_name))?;
+    let backend = crisp_backend_for_model(&spec).to_string();
+    let mut codec_path = state.resolve_model_file_by_role(&spec, "codec");
+    if codec_path.is_none() && backend.contains("qwen3-tts") {
+        let shared = state
+            .current_data_root()
+            .join("models/tts/qwen3-shared/qwen3-tts-tokenizer-12hz.gguf");
+        if shared.exists() {
+            codec_path = Some(shared);
         }
-    } else {
-        BuiltinFallbackTtsEngine
-            .synthesize(&req)
-            .await
-            .map_err(err_str)?
-    };
+    }
+    let mut default_voice_file = state.resolve_model_file_by_role(&spec, "voice_pack");
+    if backend == "qwen3-tts" && default_voice_file.is_none() {
+        default_voice_file = ensure_qwen3_06b_default_voice_pack(&model_path).await;
+    }
+
+    let srv = CrispAsrTtsServer::start_adaptive(&CrispAsrTtsLaunchConfig {
+        gpu_binary: crisp_gpu,
+        cpu_binary: cpu_bin,
+        backend,
+        model_path,
+        codec_path,
+        voice_dir: Some(voices_dir),
+        default_voice_file,
+        default_lang: chunk_lang.clone(),
+        threads: state.effective_threads(),
+        try_gpu: state.should_try_gpu(),
+    })
+    .await
+    .map_err(err_str)?;
+
+    let synth = srv.engine().synthesize(&req).await.map_err(err_str)?;
 
     let pcm_24k =
         resample_mono(&synth.samples, synth.sample_rate, INTERNAL_SAMPLE_RATE).map_err(err_str)?;
@@ -3532,9 +4090,14 @@ pub async fn run_benchmark(
                             }
                         }
                     } else if stage == "asr" {
-                        if let Some(cpu_bin) = &crisp_cpu {
-                            if let Ok(srv) = CrispAsrServerHandle::start_adaptive(
-                                &CrispAsrLaunchConfig {
+                        // ASR 벤치마크용 샘플 음성은 설치된 로컬 AI TTS 모델(Supertonic/Qwen3 등)로 생성 (Windows 기계음 제외)
+                        if let (Some(cpu_bin), Some(tts_ref_spec)) = (
+                            &crisp_cpu,
+                            state.resolve_installed_model_for_role(ModelRole::TtsMain).await,
+                        ) {
+                            if let (Some(tts_path), Ok(srv)) = (
+                                state.resolve_primary_model_file(&tts_ref_spec),
+                                CrispAsrServerHandle::start_adaptive(&CrispAsrLaunchConfig {
                                     gpu_binary: crisp_gpu.clone(),
                                     cpu_binary: cpu_bin.clone(),
                                     backend: crisp_backend_for_model(spec).to_string(),
@@ -3542,67 +4105,87 @@ pub async fn run_benchmark(
                                     default_lang: "ko".into(),
                                     threads,
                                     try_gpu,
-                                },
-                            )
-                            .await
-                            {
-                                let t0 = std::time::Instant::now();
-                                let mut audio_sec = 0.0f64;
-                                let mut cer_sum = 0.0f64;
-                                let mut ok_cnt = 0usize;
-                                for s in &sentences {
-                                    if let Ok(a) = BuiltinFallbackTtsEngine
-                                        .synthesize(&SynthRequest {
-                                            text: s.clone(),
-                                            lang: "ko".into(),
-                                            speaker_id: "narrator".into(),
-                                            emotion: EmotionTag::Neutral,
-                                            anchor_wav_path: None,
-                                            anchor_transcript: None,
-                                            preset_slot: None,
-                                            voice_prompt: None,
-                                            seed: 42,
-                                            temperature: 0.7,
-                                            speed_rate: 1.0,
-                                        })
-                                        .await
-                                    {
-                                        if let Ok(p16) = resample_mono(
-                                            &a.samples,
-                                            a.sample_rate,
-                                            VERIFIER_SAMPLE_RATE,
-                                        ) {
-                                            audio_sec +=
-                                                p16.len() as f64 / VERIFIER_SAMPLE_RATE as f64;
-                                            if let Ok(wb) = encode_f32_to_wav_bytes(
-                                                &p16,
+                                })
+                                .await,
+                            ) {
+                                let tts_backend = crisp_backend_for_model(&tts_ref_spec).to_string();
+                                let mut tts_voice = state.resolve_model_file_by_role(&tts_ref_spec, "voice_pack");
+                                if tts_backend == "qwen3-tts" && tts_voice.is_none() {
+                                    tts_voice = ensure_qwen3_06b_default_voice_pack(&tts_path).await;
+                                }
+                                if let Ok(tts_srv) = CrispAsrTtsServer::start_adaptive(&CrispAsrTtsLaunchConfig {
+                                    gpu_binary: crisp_gpu.clone(),
+                                    cpu_binary: cpu_bin.clone(),
+                                    backend: tts_backend,
+                                    model_path: tts_path,
+                                    codec_path: state.resolve_model_file_by_role(&tts_ref_spec, "codec"),
+                                    voice_dir: None,
+                                    default_voice_file: tts_voice,
+                                    default_lang: "ko".into(),
+                                    threads,
+                                    try_gpu,
+                                })
+                                .await
+                                {
+                                    let t0 = std::time::Instant::now();
+                                    let mut audio_sec = 0.0f64;
+                                    let mut cer_sum = 0.0f64;
+                                    let mut ok_cnt = 0usize;
+                                    let tts_eng = tts_srv.engine();
+                                    for s in &sentences {
+                                        if let Ok(a) = tts_eng
+                                            .synthesize(&SynthRequest {
+                                                text: s.clone(),
+                                                lang: "ko".into(),
+                                                speaker_id: "narrator".into(),
+                                                emotion: EmotionTag::Neutral,
+                                                anchor_wav_path: None,
+                                                anchor_transcript: None,
+                                                preset_slot: Some("F1".into()),
+                                                voice_prompt: Some("Warm, clear Korean audiobook narrator".into()),
+                                                seed: 42,
+                                                temperature: 0.7,
+                                                speed_rate: 1.0,
+                                            })
+                                            .await
+                                        {
+                                            if let Ok(p16) = resample_mono(
+                                                &a.samples,
+                                                a.sample_rate,
                                                 VERIFIER_SAMPLE_RATE,
                                             ) {
-                                                if let Ok(tr) = srv
-                                                    .client()
-                                                    .transcribe_wav(wb, "ko", false)
-                                                    .await
-                                                {
-                                                    cer_sum += ab_verifier::g2p_cer::compute_g2p_jamo_cer(
-                                                        s, &tr.text,
-                                                    );
-                                                    ok_cnt += 1;
+                                                audio_sec +=
+                                                    p16.len() as f64 / VERIFIER_SAMPLE_RATE as f64;
+                                                if let Ok(wb) = encode_f32_to_wav_bytes(
+                                                    &p16,
+                                                    VERIFIER_SAMPLE_RATE,
+                                                ) {
+                                                    if let Ok(tr) = srv
+                                                        .client()
+                                                        .transcribe_wav(wb, "ko", false)
+                                                        .await
+                                                    {
+                                                        cer_sum += ab_verifier::g2p_cer::compute_g2p_jamo_cer(
+                                                            s, &tr.text,
+                                                        );
+                                                        ok_cnt += 1;
+                                                    }
                                                 }
                                             }
                                         }
                                     }
+                                    let elapsed = t0.elapsed().as_secs_f64().max(0.05);
+                                    raw_rtf = (elapsed / audio_sec.max(0.1) * 1000.0).round() / 1000.0;
+                                    peak_ram_mb = srv.peak_ram_mb().max(256.0);
+                                    device_label = srv.active_device.clone();
+                                    first_pass_rate = ok_cnt as f64 / sentences.len().max(1) as f64;
+                                    cer_score = if ok_cnt > 0 {
+                                        cer_sum / ok_cnt as f64
+                                    } else {
+                                        0.0
+                                    };
+                                    measured_live = ok_cnt > 0;
                                 }
-                                let elapsed = t0.elapsed().as_secs_f64().max(0.05);
-                                raw_rtf = (elapsed / audio_sec.max(0.1) * 1000.0).round() / 1000.0;
-                                peak_ram_mb = srv.peak_ram_mb().max(256.0);
-                                device_label = srv.active_device.clone();
-                                first_pass_rate = ok_cnt as f64 / sentences.len().max(1) as f64;
-                                cer_score = if ok_cnt > 0 {
-                                    cer_sum / ok_cnt as f64
-                                } else {
-                                    0.0
-                                };
-                                measured_live = true;
                             }
                         }
                     }
@@ -3611,30 +4194,8 @@ pub async fn run_benchmark(
         }
 
         if !measured_live {
-            let t0 = std::time::Instant::now();
-            let mut audio_sec = 0.0f64;
-            for s in &sentences {
-                let res = BuiltinFallbackTtsEngine
-                    .synthesize(&SynthRequest {
-                        text: s.clone(),
-                        lang: "ko".into(),
-                        speaker_id: "narrator".into(),
-                        emotion: EmotionTag::Neutral,
-                        anchor_wav_path: None,
-                        anchor_transcript: None,
-                        preset_slot: None,
-                        voice_prompt: None,
-                        seed: 42,
-                        temperature: 0.7,
-                        speed_rate: 1.0,
-                    })
-                    .await
-                    .map_err(err_str)?;
-                audio_sec += res.samples.len() as f64 / res.sample_rate as f64;
-            }
-            let elapsed = t0.elapsed().as_secs_f64().max(0.01);
-            raw_rtf = (elapsed / audio_sec.max(0.1) * 1000.0).round() / 1000.0;
-            device_label = "cpu (미설치·시뮬레이션)".into();
+            raw_rtf = 0.0;
+            device_label = "미설치 (모델 허브에서 다운로드 필요)".into();
         }
 
         let avg_retries = (1.0 - first_pass_rate).max(0.0) * 1.5;

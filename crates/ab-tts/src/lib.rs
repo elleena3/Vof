@@ -78,6 +78,148 @@ pub fn map_voice_preset_slot(gender: &str, age_band: &str, speaker_idx: usize) -
     map_supertonic_voice_preset(gender, age_band, speaker_idx)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoicePresetOption {
+    pub id: String,
+    pub label: String,
+    pub gender: String,
+    pub description: String,
+}
+
+/// 모델 백엔드별 내장 성우/음색 프리셋 목록 반환 (UI 선택기 · 목소리 테스트 공용)
+pub fn presets_for_tts_backend(backend: &str) -> Vec<VoicePresetOption> {
+    if backend.contains("supertonic") {
+        vec![
+            VoicePresetOption {
+                id: "F1".into(),
+                label: "F1 · 차분한 여성 (중저음 해설)".into(),
+                gender: "Female".into(),
+                description: "안정적이고 차분한 중저음 여성 톤 — 소설 해설·명상·안내 추천".into(),
+            },
+            VoicePresetOption {
+                id: "F2".into(),
+                label: "F2 · 밝고 경쾌한 여성 (청년)".into(),
+                gender: "Female".into(),
+                description: "생기 있고 경쾌한 젊은 여성 톤 — 발랄한 캐릭터 대사 추천".into(),
+            },
+            VoicePresetOption {
+                id: "F3".into(),
+                label: "F3 · 또렷한 아나운서 여성".into(),
+                gender: "Female".into(),
+                description: "방송 아나운서처럼 명료한 발음 — 다큐·자막 나레이션 추천".into(),
+            },
+            VoicePresetOption {
+                id: "F4".into(),
+                label: "F4 · 당당하고 선명한 여성".into(),
+                gender: "Female".into(),
+                description: "표현력이 풍부하고 자신감 있는 톤 — 강한 여성 캐릭터·강의 추천".into(),
+            },
+            VoicePresetOption {
+                id: "F5".into(),
+                label: "F5 · 따뜻하고 부드러운 여성 (오디오북)".into(),
+                gender: "Female".into(),
+                description: "포근하고 감성적인 낭독 톤 — 장편 소설·동화 오디오북 강력 추천".into(),
+            },
+            VoicePresetOption {
+                id: "M1".into(),
+                label: "M1 · 활기차고 표준적인 남성".into(),
+                gender: "Male".into(),
+                description: "또렷하고 에너지 있는 표준 남성 톤 — 일반 나레이션·주인공 추천".into(),
+            },
+            VoicePresetOption {
+                id: "M2".into(),
+                label: "M2 · 깊고 중후한 남성 (저음)".into(),
+                gender: "Male".into(),
+                description: "묵직하고 진중한 저음 남성 톤 — 스릴러·다큐멘터리·중년 남성 추천".into(),
+            },
+            VoicePresetOption {
+                id: "M3".into(),
+                label: "M3 · 신뢰감 있는 세련된 남성".into(),
+                gender: "Male".into(),
+                description: "단정하고 권위 있는 프레젠테이션 톤 — 비문학·전문서·자막 해설 추천".into(),
+            },
+            VoicePresetOption {
+                id: "M4".into(),
+                label: "M4 · 부드럽고 친근한 젊은 남성".into(),
+                gender: "Male".into(),
+                description: "온화하고 편안한 청년 남성 톤 — 로맨스·일상물·친근한 해설 추천".into(),
+            },
+            VoicePresetOption {
+                id: "M5".into(),
+                label: "M5 · 따뜻하고 감성적인 남성 (오디오북)".into(),
+                gender: "Male".into(),
+                description: "차분히 이야기를 들려주는 스토리텔링 톤 — 장편 오디오북·감성 낭독 추천".into(),
+            },
+        ]
+    } else if backend.contains("customvoice") {
+        vec![
+            VoicePresetOption {
+                id: "sohee".into(),
+                label: "Sohee · 한국어 네이티브 여성 ★".into(),
+                gender: "Female".into(),
+                description: "따뜻하고 표현력 풍부한 한국어 네이티브 여성 성우 (다국어 지원)".into(),
+            },
+            VoicePresetOption {
+                id: "serena".into(),
+                label: "Serena · 따뜻하고 부드러운 여성".into(),
+                gender: "Female".into(),
+                description: "온화하고 차분한 여성 음색 (한·영·일·중 다국어 지원)".into(),
+            },
+            VoicePresetOption {
+                id: "vivian".into(),
+                label: "Vivian · 밝고 또렷한 젊은 여성".into(),
+                gender: "Female".into(),
+                description: "선명하고 개성 있는 젊은 여성 음색".into(),
+            },
+            VoicePresetOption {
+                id: "ono_anna".into(),
+                label: "Ono Anna · 발랄하고 섬세한 여성".into(),
+                gender: "Female".into(),
+                description: "경쾌하고 맑은 음색 (일본어 네이티브 · 다국어 지원)".into(),
+            },
+            VoicePresetOption {
+                id: "ryan".into(),
+                label: "Ryan · 리드미컬한 남성 성우".into(),
+                gender: "Male".into(),
+                description: "안정적이고 힘 있는 남성 음색 (영어 네이티브 · 다국어 지원)".into(),
+            },
+            VoicePresetOption {
+                id: "aiden".into(),
+                label: "Aiden · 밝고 친근한 젊은 남성".into(),
+                gender: "Male".into(),
+                description: "맑고 부드러운 청년 남성 음색".into(),
+            },
+            VoicePresetOption {
+                id: "uncle_fu".into(),
+                label: "Uncle Fu · 깊고 중후한 장년 남성".into(),
+                gender: "Male".into(),
+                description: "낮고 묵직한 중년·장년 남성 음색".into(),
+            },
+            VoicePresetOption {
+                id: "dylan".into(),
+                label: "Dylan · 맑고 편안한 청년 남성".into(),
+                gender: "Male".into(),
+                description: "자연스러운 젊은 남성 음색".into(),
+            },
+            VoicePresetOption {
+                id: "eric".into(),
+                label: "Eric · 개성 있고 활기찬 남성".into(),
+                gender: "Male".into(),
+                description: "생동감 있는 중저음 남성 음색".into(),
+            },
+        ]
+    } else if backend.contains("kokoro") {
+        vec![VoicePresetOption {
+            id: "af_heart".into(),
+            label: "Heart · 표준 영어 여성 (af_heart)".into(),
+            gender: "Female".into(),
+            description: "Kokoro 82M 기본 영어 여성 성우".into(),
+        }]
+    } else {
+        vec![]
+    }
+}
+
 /// 3단계 에스컬레이션 재시도 정책
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EscalationParams {
@@ -282,13 +424,22 @@ impl CrispAsrTtsServer {
             .timeout(Duration::from_secs(180))
             .build()?;
 
-        let deadline = Instant::now() + Duration::from_secs(90);
+        let deadline = Instant::now() + Duration::from_secs(150);
         let health_url = format!("{}/health", base_url);
         loop {
             if !child.is_alive() {
+                let code = child.exit_code();
+                let hint = match code {
+                    Some(0xC000_0135) => " (필수 런타임 DLL 누락 — GPU 팩 대신 CPU 모드로 전환하거나 VC++ 재배포 패키지 확인 필요)",
+                    Some(0xC000_001D) => " (구형 CPU AVX2 미지원 — [모델 허브]에서 Legacy CPU 호환팩 설치 필요)",
+                    _ => "",
+                };
                 bail!(
-                    "CrispASR TTS 서버({})가 모델 로딩 중 조기 종료되었습니다.",
-                    cfg.backend
+                    "CrispASR TTS 서버({})가 모델 로딩 중 조기 종료되었습니다 (종료 코드: {:?}, 모델: {}){}",
+                    cfg.backend,
+                    code,
+                    cfg.model_path.display(),
+                    hint
                 );
             }
             if let Ok(resp) = http.get(&health_url).send().await {
@@ -297,7 +448,7 @@ impl CrispAsrTtsServer {
                 }
             }
             if Instant::now() >= deadline {
-                bail!("CrispASR TTS 서버 /health 준비 시간 초과 (90초)");
+                bail!("CrispASR TTS 서버({}) /health 준비 시간 초과 (150초)", cfg.backend);
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
@@ -343,10 +494,41 @@ impl CrispAsrTtsEngine {
             bearer_token,
             backend,
             http: reqwest::Client::builder()
-                .timeout(Duration::from_secs(180))
+                .timeout(Duration::from_secs(240))
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new()),
         }
+    }
+}
+
+fn is_valid_supertonic_preset(v: &str) -> bool {
+    matches!(
+        v,
+        "F1" | "F2" | "F3" | "F4" | "F5" | "M1" | "M2" | "M3" | "M4" | "M5"
+    )
+}
+
+fn is_valid_qwen3_customvoice_speaker(v: &str) -> bool {
+    matches!(
+        v.to_lowercase().as_str(),
+        "sohee"
+            | "serena"
+            | "vivian"
+            | "ono_anna"
+            | "ryan"
+            | "aiden"
+            | "uncle_fu"
+            | "dylan"
+            | "eric"
+    )
+}
+
+fn default_qwen3_customvoice_for_lang(lang: &str) -> &'static str {
+    match lang.trim().to_lowercase().as_str() {
+        "ko" => "sohee",
+        "ja" => "ono_anna",
+        "zh" => "vivian",
+        _ => "ryan",
     }
 }
 
@@ -360,13 +542,18 @@ impl TTSEngine for CrispAsrTtsEngine {
         let route = route_emotion_to_anchor(req.emotion);
         let speed = (req.speed_rate * route.speed_mult).clamp(0.5, 2.0);
         let temp = (req.temperature + route.temp_delta).clamp(0.0, 1.2);
+        let lang = if req.lang.trim().is_empty() || req.lang.eq_ignore_ascii_case("original") {
+            "ko".to_string()
+        } else {
+            req.lang.trim().to_lowercase()
+        };
 
         let mut payload = serde_json::json!({
             "model": self.backend,
             "input": req.text,
-            "language": req.lang,
+            "language": lang,
             "speed": speed,
-            "seed": req.seed.abs(),
+            "seed": req.seed.unsigned_abs(),
             "response_format": "wav",
             "spoken_disclaimer": false
         });
@@ -374,21 +561,44 @@ impl TTSEngine for CrispAsrTtsEngine {
         if self.backend == "supertonic" {
             let preset = req
                 .preset_slot
-                .clone()
-                .unwrap_or_else(|| "M1".to_string());
-            payload["voice"] = serde_json::Value::String(preset);
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| is_valid_supertonic_preset(s))
+                .unwrap_or("F1");
+            payload["voice"] = serde_json::Value::String(preset.to_string());
         } else if self.backend.contains("voicedesign") {
             payload["temperature"] = serde_json::json!(temp);
-            if let Some(instr) = &req.voice_prompt {
-                if !instr.trim().is_empty() {
-                    payload["instructions"] = serde_json::Value::String(instr.clone());
-                }
+            let instr = req
+                .voice_prompt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Warm, clear, calm audiobook narrator voice with natural pacing");
+            payload["instructions"] = serde_json::Value::String(instr.to_string());
+        } else if self.backend.contains("customvoice") {
+            payload["temperature"] = serde_json::json!(temp);
+            let spk = req
+                .preset_slot
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| is_valid_qwen3_customvoice_speaker(s))
+                .map(|s| s.to_lowercase())
+                .unwrap_or_else(|| default_qwen3_customvoice_for_lang(&lang).to_string());
+            payload["voice"] = serde_json::Value::String(spk);
+            if let Some(instr) = req
+                .voice_prompt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                payload["instructions"] = serde_json::Value::String(instr.to_string());
             }
         } else if self.backend.contains("qwen3-tts") {
             payload["temperature"] = serde_json::json!(temp);
+            // CrispASR qwen3-tts Base는 --voice-dir 내부 파일 매칭 시 확장자 없는 bare stem을 요구함
             if let Some(anchor) = &req.anchor_wav_path {
-                if let Some(fname) = anchor.file_name().and_then(|s| s.to_str()) {
-                    payload["voice"] = serde_json::Value::String(fname.to_string());
+                if let Some(stem) = anchor.file_stem().and_then(|s| s.to_str()) {
+                    payload["voice"] = serde_json::Value::String(stem.to_string());
                     payload["consent_attestation"] =
                         serde_json::Value::String("Local user-created audiobook voice anchor".into());
                 }
@@ -398,8 +608,19 @@ impl TTSEngine for CrispAsrTtsEngine {
                     payload["ref_text"] = serde_json::Value::String(rt.clone());
                 }
             }
+        } else if self.backend.contains("kokoro") {
+            if let Some(preset) = req
+                .preset_slot
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| s.contains('_') && s.len() >= 4)
+            {
+                payload["voice"] = serde_json::Value::String(preset.to_string());
+            }
         } else if let Some(preset) = &req.preset_slot {
-            payload["voice"] = serde_json::Value::String(preset.clone());
+            if !preset.trim().is_empty() {
+                payload["voice"] = serde_json::Value::String(preset.trim().to_string());
+            }
         }
 
         let resp = self
@@ -409,9 +630,18 @@ impl TTSEngine for CrispAsrTtsEngine {
             .json(&payload)
             .send()
             .await
-            .context("CrispASR TTS HTTP 호출 실패")?
-            .error_for_status()
-            .context("CrispASR TTS HTTP 오류 응답")?;
+            .context("CrispASR TTS HTTP 호출 실패")?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let err_body = resp.text().await.unwrap_or_default();
+            bail!(
+                "CrispASR TTS 합성 오류 ({} · HTTP {}): {}",
+                self.backend,
+                status.as_u16(),
+                err_body.trim()
+            );
+        }
 
         let wav_bytes = resp.bytes().await?;
         decode_wav_bytes_to_f32(&wav_bytes)
@@ -469,109 +699,8 @@ impl TTSEngine for QwenTtsServerEngine {
     }
 }
 
-/// Windows 내장 SAPI5 (모델 미설치 / Tier D 즉시 체험용) + 크로스플랫폼 오프라인 미리보기 폴백 엔진
-pub struct BuiltinFallbackTtsEngine;
-
-#[async_trait]
-impl TTSEngine for BuiltinFallbackTtsEngine {
-    fn engine_name(&self) -> &str {
-        "builtin_fallback_tts"
-    }
-
-    async fn synthesize(&self, req: &SynthRequest) -> Result<SynthAudio> {
-        #[cfg(windows)]
-        {
-            if let Ok(audio) = synthesize_windows_sapi5(&req.text, req.speed_rate) {
-                if !audio.samples.is_empty() {
-                    return Ok(audio);
-                }
-            }
-        }
-        Ok(synthesize_offline_preview_tone(
-            &req.text,
-            &req.speaker_id,
-            req.emotion,
-        ))
-    }
-}
-
-#[cfg(windows)]
-fn synthesize_windows_sapi5(text: &str, speed_rate: f32) -> Result<SynthAudio> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    let tmp_wav = std::env::temp_dir().join(format!("vof_sapi_{}.wav", uuid::Uuid::new_v4()));
-    let rate = (((speed_rate - 1.0) * 8.0).round() as i32).clamp(-6, 6);
-    let escaped = text.replace('\'', "''").replace('\n', " ");
-    let script = format!(
-        "Add-Type -AssemblyName System.Speech; \
-         $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; \
-         $s.Rate = {}; \
-         $s.SetOutputToWaveFile('{}'); \
-         $s.Speak('{}'); \
-         $s.Dispose();",
-        rate,
-        tmp_wav.display(),
-        escaped
-    );
-    let status = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .creation_flags(CREATE_NO_WINDOW)
-        .status()?;
-    if !status.success() || !tmp_wav.exists() {
-        let _ = std::fs::remove_file(&tmp_wav);
-        anyhow::bail!("Windows SAPI5 합성 실패");
-    }
-    let bytes = std::fs::read(&tmp_wav)?;
-    let _ = std::fs::remove_file(&tmp_wav);
-    decode_wav_bytes_to_f32(&bytes)
-}
-
-/// 모델 미설치 환경에서도 오디오 파이프라인·재생·내보내기를 즉시 검증할 수 있는 부드러운 음절 리듬 프리뷰
-pub fn synthesize_offline_preview_tone(
-    text: &str,
-    speaker_id: &str,
-    emotion: EmotionTag,
-) -> SynthAudio {
-    let sr = 24_000u32;
-    let syl_count = text
-        .chars()
-        .filter(|c| !c.is_whitespace() && !c.is_ascii_punctuation())
-        .count()
-        .clamp(3, 60);
-    let base_freq = match speaker_id {
-        "fox" => 392.0f32,
-        "owl" => 196.0f32,
-        "system_voice" => 523.25f32,
-        _ => 261.63f32,
-    };
-    let emo_mult = match emotion {
-        EmotionTag::Intense => 1.15,
-        EmotionTag::Joyful => 1.10,
-        EmotionTag::Soft => 0.90,
-        EmotionTag::Tense => 1.08,
-        EmotionTag::Neutral => 1.0,
-    };
-    let syl_samples = (sr as f32 * 0.14) as usize;
-    let gap_samples = (sr as f32 * 0.03) as usize;
-    let mut out = Vec::with_capacity(syl_count * (syl_samples + gap_samples));
-
-    for idx in 0..syl_count {
-        let pitch = base_freq * emo_mult * (1.0 + ((idx % 5) as f32 - 2.0) * 0.04);
-        for n in 0..syl_samples {
-            let t = n as f32 / sr as f32;
-            let env = (std::f32::consts::PI * n as f32 / syl_samples as f32).sin();
-            let wave = (2.0 * std::f32::consts::PI * pitch * t).sin() * 0.65
-                + (2.0 * std::f32::consts::PI * pitch * 2.0 * t).sin() * 0.25;
-            out.push(wave * env * 0.22);
-        }
-        out.extend(std::iter::repeat_n(0.0f32, gap_samples));
-    }
-    SynthAudio {
-        samples: out,
-        sample_rate: sr,
-    }
-}
+// 참고: Windows 기본 SAPI5 기계음 폴백은 사용자 요청에 따라 v0.7.0에서 완전히 제거되었습니다.
+// 모든 음성 합성은 다운로드된 로컬 AI 목소리 모델(Supertonic 3, Qwen3-TTS, Kokoro 등)만 사용합니다.
 
 pub fn decode_wav_bytes_to_f32(bytes: &[u8]) -> Result<SynthAudio> {
     let cursor = std::io::Cursor::new(bytes);
@@ -707,5 +836,107 @@ mod tests {
             .unwrap();
         assert_eq!(audio.sample_rate, 24_000);
         assert_eq!(audio.samples.len(), 2400);
+    }
+
+    #[tokio::test]
+    async fn qwen3_tts_base_sends_bare_stem_without_wav_extension() {
+        let wav_bytes = encode_f32_to_wav_bytes(&vec![0.1f32; 1200], 24_000).unwrap();
+        let wav_clone = wav_bytes.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                assert!(req_str.contains("\"voice\":\"narrator_neutral\""));
+                assert!(!req_str.contains("narrator_neutral.wav"));
+                assert!(req_str.contains("\"consent_attestation\""));
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    wav_clone.len()
+                );
+                let _ = sock.write_all(header.as_bytes()).await;
+                let _ = sock.write_all(&wav_clone).await;
+            }
+        });
+
+        let eng = CrispAsrTtsEngine::new(
+            format!("http://{}", addr),
+            "tok".into(),
+            "qwen3-tts".into(),
+        );
+        let audio = eng
+            .synthesize(&SynthRequest {
+                text: "테스트 문장입니다.".into(),
+                lang: "ko".into(),
+                speaker_id: "narrator".into(),
+                emotion: EmotionTag::Neutral,
+                anchor_wav_path: Some(PathBuf::from("/tmp/voices/narrator_neutral.wav")),
+                anchor_transcript: Some("기준 대사".into()),
+                preset_slot: None,
+                voice_prompt: None,
+                seed: 7,
+                temperature: 0.7,
+                speed_rate: 1.0,
+            })
+            .await
+            .unwrap();
+        assert_eq!(audio.samples.len(), 1200);
+    }
+
+    #[tokio::test]
+    async fn voicedesign_always_supplies_non_empty_instructions() {
+        let wav_bytes = encode_f32_to_wav_bytes(&vec![0.1f32; 1200], 24_000).unwrap();
+        let wav_clone = wav_bytes.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                assert!(req_str.contains("\"instructions\":\"Warm, clear"));
+                assert!(!req_str.contains("\"voice\":"));
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    wav_clone.len()
+                );
+                let _ = sock.write_all(header.as_bytes()).await;
+                let _ = sock.write_all(&wav_clone).await;
+            }
+        });
+
+        let eng = CrispAsrTtsEngine::new(
+            format!("http://{}", addr),
+            "tok".into(),
+            "qwen3-tts-1.7b-voicedesign".into(),
+        );
+        let audio = eng
+            .synthesize(&SynthRequest {
+                text: "안녕하세요.".into(),
+                lang: "ko".into(),
+                speaker_id: "narrator".into(),
+                emotion: EmotionTag::Neutral,
+                anchor_wav_path: None,
+                anchor_transcript: None,
+                preset_slot: Some("M1".into()),
+                voice_prompt: Some("   ".into()),
+                seed: 9,
+                temperature: 0.7,
+                speed_rate: 1.0,
+            })
+            .await
+            .unwrap();
+        assert_eq!(audio.samples.len(), 1200);
+    }
+
+    #[test]
+    fn preset_catalog_lists_10_supertonic_and_9_customvoice() {
+        assert_eq!(presets_for_tts_backend("supertonic").len(), 10);
+        assert_eq!(presets_for_tts_backend("qwen3-tts-1.7b-customvoice").len(), 9);
+        assert_eq!(presets_for_tts_backend("kokoro").len(), 1);
     }
 }
