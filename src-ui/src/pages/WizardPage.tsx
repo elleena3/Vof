@@ -122,6 +122,12 @@ export function WizardPage() {
   }, [activePid]);
 
   useEffect(() => {
+    if (activeProject?.summary.book_mode === "SubtitleNarration") {
+      setExportMode("WavPlusSrt");
+    }
+  }, [activeProject?.summary.book_mode]);
+
+  useEffect(() => {
     const installedVlm = models.find(
       (m) =>
         m.role === "PdfVisionOcr" &&
@@ -150,6 +156,19 @@ export function WizardPage() {
   }
 
   const projectId = activeProject.summary.project_id;
+  const isSubtitleNarration = activeProject.summary.book_mode === "SubtitleNarration";
+  const isScriptDrama = activeProject.summary.book_mode === "ScriptDrama";
+
+  const fmtSyncMs = (ms: number) => {
+    const clamped = Math.max(0, Math.round(ms));
+    const h = Math.floor(clamped / 3_600_000);
+    const m = Math.floor((clamped % 3_600_000) / 60_000);
+    const s = ((clamped % 60_000) / 1000).toFixed(2).padStart(5, "0");
+    return h > 0
+      ? `${h}:${String(m).padStart(2, "0")}:${s}`
+      : `${String(m).padStart(2, "0")}:${s}`;
+  };
+
   const defaultTtsModel = models.find(
     (m) =>
       (m.role === "TtsMain" || m.role === "TtsAnchor") &&
@@ -438,10 +457,30 @@ export function WizardPage() {
                   </span>
                 )}
               </div>
-              <div><b>낭독 방식:</b> {activeProject.summary.book_mode} · <b>총 챕터:</b> {activeProject.chapters.length}개</div>
-              <p className="text-xs text-[var(--color-text-secondary)]">
-                PDF·EPUB·TXT 등 어떤 형식의 문서를 열어도 AI 모델이 가장 정확하게 읽는 정규화 Markdown(.md)으로 먼저 변환한 뒤 화자 분석·번역을 수행합니다.
-              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <span>
+                  <b>낭독 방식:</b>{" "}
+                  {isSubtitleNarration
+                    ? "🎬 자막 싱크 나레이션 (단일 해설자 고정)"
+                    : isScriptDrama
+                    ? "🎭 대본 자동 화자 분리"
+                    : activeProject.summary.book_mode}
+                </span>
+                <span>· <b>총 챕터:</b> {activeProject.chapters.length}개</span>
+              </div>
+              {isSubtitleNarration ? (
+                <div className="text-xs text-[var(--color-status-info)] bg-[var(--color-status-info)]/10 px-3 py-2 rounded-lg">
+                  🎬 <b>자막 타임코드 싱크 나레이션 모드</b>: 자막 대화체는 화자 구분이 불분명해 목소리가 흔들릴 수 있으므로 <b>단일 해설자(나레이션) 전용</b>으로 고정됩니다. 내보내기 시 각 자막의 원본 시작·종료 타임코드에 맞춰 오디오가 자동 동기화되며, 자막 슬롯보다 발화가 길면 피치 변화 없이 자연스럽게 배속 보정됩니다.
+                </div>
+              ) : isScriptDrama ? (
+                <div className="text-xs text-[var(--color-status-pass)] bg-[var(--color-status-pass)]/10 px-3 py-2 rounded-lg">
+                  🎭 <b>대본 모드 자동 인식</b>: <code>화자: 대사</code>·괄호 감정 지시·지문을 자동 분석해 등장인물 {activeProject.characters.length}명을 확정 등록했습니다. LLM 분석 없이도 바로 3단계에서 캐릭터별 목소리를 지정할 수 있습니다.
+                </div>
+              ) : (
+                <p className="text-xs text-[var(--color-text-secondary)]">
+                  PDF·EPUB·TXT·대본·자막 등 어떤 형식의 문서를 열어도 정규화 Markdown(.md)으로 먼저 변환한 뒤 화자 분석·번역을 수행합니다.
+                </p>
+              )}
             </div>
 
             {/* 번역 오디오북 목표 언어 & 검열제거 원문 충실 설정 */}
@@ -614,23 +653,35 @@ export function WizardPage() {
           <div className="grid grid-cols-12 gap-4 h-full">
             <div className="col-span-4 bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] rounded-2xl p-4 flex flex-col gap-3 overflow-y-auto">
               <div className="flex items-center justify-between">
-                <h3 className="font-bold text-sm">등장인물 ({activeProject.characters.length})</h3>
-                <button
-                  onClick={async () => {
-                    try {
-                      await ipc("undo_last_character_merge", { projectId });
-                      await reloadDetails();
-                      await reloadChunks();
-                      showToast("info", "방금 인물 합치기를 되돌렸습니다.");
-                    } catch (e) {
-                      showToast("warn", String(e));
-                    }
-                  }}
-                  className="text-xs px-2 py-1 rounded bg-[var(--color-bg-elevated)] flex items-center gap-1"
-                >
-                  <Undo2 className="w-3 h-3" /> 합치기 취소
-                </button>
+                <h3 className="font-bold text-sm">
+                  {isSubtitleNarration
+                    ? "나레이션 화자 (단일 고정)"
+                    : `등장인물 (${activeProject.characters.length})`}
+                </h3>
+                {!isSubtitleNarration && (
+                  <button
+                    onClick={async () => {
+                      try {
+                        await ipc("undo_last_character_merge", { projectId });
+                        await reloadDetails();
+                        await reloadChunks();
+                        showToast("info", "방금 인물 합치기를 되돌렸습니다.");
+                      } catch (e) {
+                        showToast("warn", String(e));
+                      }
+                    }}
+                    className="text-xs px-2 py-1 rounded bg-[var(--color-bg-elevated)] flex items-center gap-1"
+                  >
+                    <Undo2 className="w-3 h-3" /> 합치기 취소
+                  </button>
+                )}
               </div>
+
+              {isSubtitleNarration && (
+                <div className="p-2.5 rounded-xl bg-[var(--color-status-info)]/10 border border-[var(--color-status-info)]/30 text-[11px] text-[var(--color-status-info)] leading-relaxed">
+                  🔒 자막 파일은 대화체 화자 혼선으로 목소리가 깨지지 않도록 <b>단일 해설자 나레이션</b>으로 고정됩니다. 다른 언어로 번역해도 원본 타임코드 싱크가 1:1 유지됩니다.
+                </div>
+              )}
 
               {/* 빠른 번역 언어 & 검열제거 토글 */}
               <div className="p-2.5 rounded-xl bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)] space-y-2">
@@ -660,13 +711,17 @@ export function WizardPage() {
               </div>
 
               <button
-                disabled={llmBusy}
+                disabled={llmBusy || (isSubtitleNarration && targetLang === "original")}
                 onClick={handleRunLlmAnalysis}
-                className="w-full py-2.5 px-3 rounded-xl bg-[var(--color-accent-soft)] border border-[var(--color-accent-500)]/50 text-[var(--color-accent-500)] font-bold text-xs flex items-center justify-center gap-1.5"
+                className="w-full py-2.5 px-3 rounded-xl bg-[var(--color-accent-soft)] border border-[var(--color-accent-500)]/50 text-[var(--color-accent-500)] font-bold text-xs flex items-center justify-center gap-1.5 disabled:opacity-50"
               >
                 <Sparkles className="w-3.5 h-3.5 shrink-0" />
                 {llmBusy
-                  ? activeStageNotice ?? "AI 정밀 화자·감정 분석 중..."
+                  ? activeStageNotice ?? "AI 분석·번역 중..."
+                  : isSubtitleNarration
+                  ? targetLang !== "original"
+                    ? `AI 자막 ${targetLang.toUpperCase()} 번역 (타임코드 싱크 유지)`
+                    : "자막은 단일 해설자 고정 (번역 언어 선택 시 활성화)"
                   : targetLang !== "original"
                   ? `AI 화자 분석 및 ${targetLang.toUpperCase()} 번역 실행`
                   : verbatimUncensored
@@ -676,7 +731,10 @@ export function WizardPage() {
 
               {targetLang !== "original" && (
                 <div className="text-[11px] text-[var(--color-text-secondary)] px-1">
-                  선택된 목표 언어: <b>{targetLangLabel}</b> (정규화 .md 원문 기준으로 번역)
+                  선택된 목표 언어: <b>{targetLangLabel}</b>{" "}
+                  {isSubtitleNarration
+                    ? "(원본 자막 타임코드 1:1 유지 번역)"
+                    : "(정규화 .md 원문 기준으로 번역)"}
                 </div>
               )}
 
@@ -702,8 +760,8 @@ export function WizardPage() {
                 ))}
               </div>
 
-              {/* 인물 합치기 (Merge) */}
-              {activeProject.characters.length >= 2 && (
+              {/* 인물 합치기 (Merge) — 자막 나레이션 모드에서는 숨김 */}
+              {!isSubtitleNarration && activeProject.characters.length >= 2 && (
                 <div className="p-3 rounded-xl bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)] space-y-2">
                   <div className="text-[11px] font-bold flex items-center gap-1 text-[var(--color-text-secondary)]">
                     <GitMerge className="w-3.5 h-3.5" /> 중복 인물 합치기
@@ -747,7 +805,9 @@ export function WizardPage() {
                 onClick={() => setWizardStep(3)}
                 className="mt-auto w-full py-2.5 rounded-xl bg-[var(--color-accent-500)] text-[#121316] font-bold text-sm"
               >
-                다음: 캐릭터 목소리 고정 →
+                {isSubtitleNarration
+                  ? "다음: 해설자 목소리 고정 →"
+                  : "다음: 캐릭터 목소리 고정 →"}
               </button>
             </div>
 
@@ -798,11 +858,17 @@ export function WizardPage() {
                       >
                         <div className="p-3 rounded-xl bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)]">
                           <div className="flex items-center justify-between text-xs mb-1">
-                            <span className="font-bold flex items-center gap-1.5" style={{ color: c.speaker_color }}>
+                            <span className="font-bold flex flex-wrap items-center gap-1.5" style={{ color: c.speaker_color }}>
                               {c.speaker_name} · {c.emotion}
                               <span className="px-1.5 py-0.2 rounded bg-[var(--color-bg-surface)] text-[10px] font-mono text-[var(--color-text-secondary)]">
                                 {c.lang.toUpperCase()}
                               </span>
+                              {c.sync_start_ms != null && c.sync_end_ms != null && (
+                                <span className="px-1.5 py-0.5 rounded bg-[var(--color-status-info)]/15 text-[10px] font-mono text-[var(--color-status-info)]">
+                                  ⏱ {fmtSyncMs(c.sync_start_ms)} → {fmtSyncMs(c.sync_end_ms)} (
+                                  {((c.sync_end_ms - c.sync_start_ms) / 1000).toFixed(1)}초)
+                                </span>
+                              )}
                             </span>
                             {statusBadge(c)}
                           </div>
@@ -820,9 +886,15 @@ export function WizardPage() {
         {wizardStep === 3 && (
           <div className="max-w-4xl mx-auto space-y-5 overflow-y-auto h-full pb-6">
             <div>
-              <h2 className="text-lg font-bold">3단계: 캐릭터 목소리 고정 (앵커 생성 · 성우함 저장)</h2>
+              <h2 className="text-lg font-bold">
+                {isSubtitleNarration
+                  ? "3단계: 자막 나레이션 해설자 목소리 고정"
+                  : "3단계: 캐릭터 목소리 고정 (앵커 생성 · 성우함 저장)"}
+              </h2>
               <p className="text-xs text-[var(--color-text-secondary)] mt-1">
-                목소리 분위기를 적고 [기준 목소리 생성]을 누르면 설치된 목소리 AI(Qwen3-TTS VoiceDesign/0.6B 또는 Supertonic 3)로 기준 음성을 만들어 고정합니다.
+                {isSubtitleNarration
+                  ? "영상 전체를 일관된 톤으로 읽을 해설자 목소리를 설정하고 [기준 목소리 생성·고정]을 눌러 주세요."
+                  : "목소리 분위기를 적고 [기준 목소리 생성]을 누르면 설치된 목소리 AI(Qwen3-TTS VoiceDesign/0.6B 또는 Supertonic 3)로 기준 음성을 만들어 고정합니다."}
               </p>
             </div>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -980,9 +1052,16 @@ export function WizardPage() {
                       key={c.chunk_id}
                       className="p-3.5 rounded-xl bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)] space-y-2"
                     >
-                      <div className="flex items-center justify-between text-xs">
-                        <span className="font-bold" style={{ color: c.speaker_color }}>
-                          #{c.seq_idx} · {c.speaker_name} · {c.emotion}
+                      <div className="flex flex-wrap items-center justify-between gap-1 text-xs">
+                        <span className="font-bold flex flex-wrap items-center gap-1.5" style={{ color: c.speaker_color }}>
+                          <span>
+                            #{c.seq_idx} · {c.speaker_name} · {c.emotion}
+                          </span>
+                          {c.sync_start_ms != null && c.sync_end_ms != null && (
+                            <span className="px-1.5 py-0.5 rounded bg-[var(--color-status-info)]/15 text-[10px] font-mono text-[var(--color-status-info)]">
+                              ⏱ {fmtSyncMs(c.sync_start_ms)} → {fmtSyncMs(c.sync_end_ms)}
+                            </span>
+                          )}
                         </span>
                         <div className="flex items-center gap-2">
                           {c.last_cer !== null && (
@@ -997,7 +1076,9 @@ export function WizardPage() {
                           )}
                           {statusBadge(c)}
                           <span className="text-[var(--color-text-muted)]">
-                            ⏱ {(c.pause_after_ms / 1000).toFixed(1)}초
+                            {c.sync_start_ms != null && c.sync_end_ms != null
+                              ? `슬롯 ${((c.sync_end_ms - c.sync_start_ms) / 1000).toFixed(1)}초`
+                              : `⏱ ${(c.pause_after_ms / 1000).toFixed(1)}초`}
                           </span>
                         </div>
                       </div>
@@ -1143,13 +1224,28 @@ export function WizardPage() {
             {/* 우측 4종 목적별 저장 패널 (42%) */}
             <div className="col-span-5 bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] rounded-2xl p-5 flex flex-col justify-between gap-4">
               <div className="space-y-4">
-                <h3 className="font-bold text-base">오디오북 완성 및 내보내기</h3>
+                <h3 className="font-bold text-base">
+                  {isSubtitleNarration
+                    ? "자막 싱크 나레이션 오디오 내보내기"
+                    : "오디오북 완성 및 내보내기"}
+                </h3>
+                {isSubtitleNarration && (
+                  <div className="p-3 rounded-xl bg-[var(--color-status-info)]/10 border border-[var(--color-status-info)]/30 text-xs text-[var(--color-status-info)]">
+                    🎬 <b>타임코드 싱크 자동 적용됨</b>: 모든 출력 형식(WAV/MP3/M4B)이 원본 자막 타임라인에 정확히 맞춰 배치되며, 슬롯 초과 문장은 피치 보존 자동 배속으로 다음 자막과 겹치지 않습니다. 영상 편집기(Premiere·DaVinci·CapCut)에는 <b>WAV + SRT</b> 또는 <b>MP3</b>를 추천합니다.
+                  </div>
+                )}
                 <div className="space-y-2">
                   {(
                     [
                       ["M4bAudiobook", "📱 스마트폰 오디오북 (M4B + SRT)", "챕터 이동 · 0-WAV-Read 증분 조립"],
-                      ["Mp3Universal", "🚗 범용 MP3 (자동차/USB)", "어디서나 호환되는 128k MP3"],
-                      ["WavPlusSrt", "🎬 영상 편집용 무손실 (WAV + SRT)", "24kHz 마스터링 WAV + 자막"],
+                      ["Mp3Universal", "🚗 범용 MP3 (자동차/USB/영상)", "어디서나 호환되는 128k MP3"],
+                      [
+                        "WavPlusSrt",
+                        isSubtitleNarration
+                          ? "🎬 영상 편집용 무손실 (WAV + SRT) ★ 싱크 추천"
+                          : "🎬 영상 편집용 무손실 (WAV + SRT)",
+                        "24kHz 마스터링 WAV + 원본 타임코드 자막",
+                      ],
                       ["OfflineHtmlPackage", "🌐 오프라인 웹 감상 패키지 (HTML ZIP)", "브라우저만으로 카라오케 재생"],
                     ] as const
                   ).map(([id, title, desc]) => (

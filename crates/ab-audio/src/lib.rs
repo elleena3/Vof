@@ -166,12 +166,152 @@ pub fn apply_monologue_filter(samples: &mut [f32], sample_rate: u32) {
     }
 }
 
-/// 단문(<10초) 가드 포함 선형 RMS/피크 안전 정규화 (-18 LUFS 근사, -1.5 dBTP 클램프)
+/// 앞뒤 과도한 TTS 무음 패딩 제거 (자막 싱크 여유 확보, 말끝 손실 방지를 위해 keep_pad_ms 보존)
+pub fn trim_silence_f32(
+    samples: &[f32],
+    sample_rate: u32,
+    threshold_dbfs: f32,
+    keep_pad_ms: u32,
+) -> Vec<f32> {
+    if samples.is_empty() {
+        return Vec::new();
+    }
+    let thresh = 10.0f32.powf(threshold_dbfs / 20.0);
+    let pad = (sample_rate as usize * keep_pad_ms as usize) / 1000;
+    let Some(first) = samples.iter().position(|&s| s.abs() >= thresh) else {
+        return samples.to_vec();
+    };
+    let last = samples
+        .iter()
+        .rposition(|&s| s.abs() >= thresh)
+        .unwrap_or(samples.len() - 1);
+    let start = first.saturating_sub(pad);
+    let end = (last + 1 + pad).min(samples.len());
+    samples[start..end].to_vec()
+}
+
+/// FFmpeg `atempo` 체인 생성 (단일 필터 범위 0.5~2.0을 초과해도 자동 직렬 분할)
+pub fn build_ffmpeg_atempo_chain(tempo: f64) -> String {
+    let mut rem = tempo.clamp(0.5, 4.0);
+    let mut parts = Vec::new();
+    while rem > 2.0 {
+        parts.push("atempo=2.0".to_string());
+        rem /= 2.0;
+    }
+    while rem < 0.5 {
+        parts.push("atempo=0.5".to_string());
+        rem /= 0.5;
+    }
+    parts.push(format!("atempo={:.4}", rem));
+    parts.join(",")
+}
+
+/// 순수 Rust Hann-window 50% OLA 시간 압축 폴백 (FFmpeg 없을 때 피치 변화 없이 길이 맞춤)
+fn ola_time_compress_f32(samples: &[f32], sample_rate: u32, tempo: f64) -> Vec<f32> {
+    if samples.len() < 1024 || tempo <= 1.01 {
+        return samples.to_vec();
+    }
+    let win_len = ((sample_rate as usize * 30) / 1000).max(256) & !1; // ~30ms 짝수 윈도우
+    let syn_hop = win_len / 2;
+    let ana_hop = ((syn_hop as f64) * tempo).round().max(1.0) as usize;
+    let target_len = ((samples.len() as f64) / tempo).round().max(1.0) as usize;
+    let mut out = vec![0.0f32; target_len + win_len];
+
+    let hann: Vec<f32> = (0..win_len)
+        .map(|i| {
+            0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / (win_len as f32)).cos())
+        })
+        .collect();
+
+    let mut in_pos = 0usize;
+    let mut out_pos = 0usize;
+    while in_pos + win_len <= samples.len() && out_pos + win_len <= out.len() {
+        for k in 0..win_len {
+            out[out_pos + k] += samples[in_pos + k] * hann[k];
+        }
+        in_pos += ana_hop;
+        out_pos += syn_hop;
+    }
+    out.truncate(target_len);
+    out
+}
+
+/// 피치 보존 시간 맞춤 (FFmpeg `atempo` 우선 사용, 부재 시 순수 Rust OLA 폴백)
+pub fn time_stretch_pcm_pitch_preserving(
+    samples: &[f32],
+    sample_rate: u32,
+    tempo: f64,
+    ffmpeg_bin: Option<&Path>,
+) -> Result<Vec<f32>> {
+    if samples.is_empty() || tempo <= 1.01 {
+        return Ok(samples.to_vec());
+    }
+    if let Some(ff) = ffmpeg_bin.filter(|p| p.exists()) {
+        let uid = format!(
+            "vof_tempo_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let in_wav = std::env::temp_dir().join(format!("{}_in.wav", uid));
+        let out_wav = std::env::temp_dir().join(format!("{}_out.wav", uid));
+        if write_wav_f32_mono(&in_wav, samples, sample_rate).is_ok() {
+            let af = build_ffmpeg_atempo_chain(tempo);
+            let sr_s = sample_rate.to_string();
+            let in_s = in_wav.to_string_lossy().to_string();
+            let out_s = out_wav.to_string_lossy().to_string();
+            let res = run_hidden_cmd(
+                ff,
+                &[
+                    "-hide_banner",
+                    "-y",
+                    "-i",
+                    &in_s,
+                    "-af",
+                    &af,
+                    "-ar",
+                    &sr_s,
+                    "-ac",
+                    "1",
+                    &out_s,
+                ],
+            );
+            let _ = std::fs::remove_file(&in_wav);
+            if let Ok(output) = res {
+                if output.status.success() && out_wav.exists() {
+                    if let Ok((stretched, sr_out)) = read_wav_f32_mono(&out_wav) {
+                        let _ = std::fs::remove_file(&out_wav);
+                        return resample_mono(&stretched, sr_out, sample_rate);
+                    }
+                }
+            }
+            let _ = std::fs::remove_file(&out_wav);
+        }
+    }
+    Ok(ola_time_compress_f32(samples, sample_rate, tempo))
+}
+
+/// 발화 구간(Active Speech) 기준 RMS/피크 안전 정규화 (-18 LUFS 근사, -1.5 dBTP 클램프)
+/// 자막 싱크 트랙처럼 긴 무음 구간이 섞여 있어도 발화 구간이 과증폭되지 않도록 보호합니다.
 pub fn normalize_loudness_fallback(samples: &mut [f32], target_lufs: f32, peak_dbtp: f32) {
     if samples.is_empty() {
         return;
     }
-    let rms = (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt();
+    let mut sum_sq = 0.0f64;
+    let mut active_cnt = 0usize;
+    for &s in samples.iter() {
+        if s.abs() > 0.002 {
+            sum_sq += (s as f64) * (s as f64);
+            active_cnt += 1;
+        }
+    }
+    let rms = if active_cnt > 128 {
+        (sum_sq / active_cnt as f64).sqrt() as f32
+    } else {
+        (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt()
+    };
     if rms < 1e-6 {
         return;
     }
@@ -212,7 +352,13 @@ pub fn compute_chapter_aggregate_hash(chunks: &[StudioChunkDto]) -> String {
         h.update(b"|");
         h.update(c.emotion.as_str().as_bytes());
         h.update(b"|");
-        h.update(format!("{:.3}|{}|{}|", c.speed_rate, c.pause_after_ms, c.is_monologue).as_bytes());
+        h.update(
+            format!(
+                "{:.3}|{}|{}|{:?}|{:?}|",
+                c.speed_rate, c.pause_after_ms, c.is_monologue, c.sync_start_ms, c.sync_end_ms
+            )
+            .as_bytes(),
+        );
         if let Some(p) = &c.wav_path {
             h.update(p.as_bytes());
         }
@@ -257,43 +403,129 @@ pub fn build_or_reuse_chapter_cache(
         }
     }
 
-    // 2. 해시 불일치 → 해당 챕터 청크만 24kHz 조립
+    // 2. 해시 불일치 → 자막 싱크 타임라인 모드 vs 일반 순차 조립 모드 분기
+    let has_sync_timestamps = chunks.iter().any(|c| c.sync_start_ms.is_some());
     let mut assembled: Vec<f32> = Vec::new();
     let mut cues: Vec<SubtitleCue> = Vec::new();
-    let mut cursor_ms = 0u64;
 
-    for (idx, chunk) in chunks.iter().enumerate() {
-        let Some(ref wp) = chunk.wav_path else { continue };
-        let path = Path::new(wp);
-        if !path.exists() {
-            continue;
+    if has_sync_timestamps {
+        let synced_items: Vec<&StudioChunkDto> = chunks
+            .iter()
+            .filter(|c| c.wav_path.as_ref().map(|p| Path::new(p).exists()).unwrap_or(false))
+            .collect();
+
+        let mut max_end_ms = 0u64;
+        for (idx, chunk) in synced_items.iter().enumerate() {
+            let Some(ref wp) = chunk.wav_path else { continue };
+            let (raw, sr) = read_wav_f32_mono(Path::new(wp))?;
+            let resampled = resample_mono(&raw, sr, INTERNAL_SAMPLE_RATE)?;
+            let mut pcm = trim_silence_f32(&resampled, INTERNAL_SAMPLE_RATE, -44.0, 25);
+
+            let start_ms = chunk.sync_start_ms.unwrap_or(max_end_ms as i64).max(0) as u64;
+            let raw_end = chunk
+                .sync_end_ms
+                .unwrap_or((start_ms + 1000) as i64)
+                .max(start_ms as i64 + 150) as u64;
+            let slot_ms = raw_end.saturating_sub(start_ms).max(150);
+
+            let next_start_ms = synced_items
+                .get(idx + 1)
+                .and_then(|n| n.sync_start_ms)
+                .map(|v| v.max(0) as u64);
+
+            // 자연스러운 싱크 허용 창: 다음 자막 시작 50ms 전을 절대 침범하지 않으며,
+            // 빈 여유가 있더라도 원본 슬롯 대비 최대 +25% / +350ms 이내로 피치 보존 배속 자동 맞춤
+            let grace_end_ms =
+                (raw_end + 350).min(start_ms + ((slot_ms as f64) * 1.25).round() as u64);
+            let hard_end_ms = match next_start_ms {
+                Some(ns) if ns > start_ms + 180 => ns - 50,
+                _ => grace_end_ms,
+            };
+            let allowed_dur_ms = hard_end_ms.min(grace_end_ms).saturating_sub(start_ms).max(180);
+
+            let actual_dur_ms =
+                ((pcm.len() as f64 / INTERNAL_SAMPLE_RATE as f64) * 1000.0).round() as u64;
+            if actual_dur_ms > allowed_dur_ms {
+                let tempo = (actual_dur_ms as f64 / allowed_dur_ms as f64).clamp(1.0, 2.2);
+                pcm = time_stretch_pcm_pitch_preserving(
+                    &pcm,
+                    INTERNAL_SAMPLE_RATE,
+                    tempo,
+                    ffmpeg_bin,
+                )?;
+            }
+
+            apply_emotion_gain_and_limiter(&mut pcm, chunk.emotion);
+            apply_cosine_fade(&mut pcm, INTERNAL_SAMPLE_RATE, 8.0);
+
+            let start_sample =
+                ((start_ms as f64 / 1000.0) * INTERNAL_SAMPLE_RATE as f64).round() as usize;
+            let needed = start_sample + pcm.len();
+            if assembled.len() < needed {
+                assembled.resize(needed, 0.0);
+            }
+            for (k, &s) in pcm.iter().enumerate() {
+                assembled[start_sample + k] = (assembled[start_sample + k] + s).clamp(-0.98, 0.98);
+            }
+
+            let placed_end_ms = start_ms
+                + ((pcm.len() as f64 / INTERNAL_SAMPLE_RATE as f64) * 1000.0).round() as u64;
+            max_end_ms = max_end_ms.max(raw_end).max(placed_end_ms);
+
+            cues.push(SubtitleCue {
+                chunk_id: chunk.chunk_id.clone(),
+                speaker_name: chunk.speaker_name.clone(),
+                start_ms,
+                end_ms: raw_end,
+                text: chunk.display_text.clone(),
+            });
         }
-        let (raw, sr) = read_wav_f32_mono(path)?;
-        let mut pcm = resample_mono(&raw, sr, INTERNAL_SAMPLE_RATE)?;
-        apply_emotion_gain_and_limiter(&mut pcm, chunk.emotion);
-        if chunk.is_monologue {
-            apply_monologue_filter(&mut pcm, INTERNAL_SAMPLE_RATE);
+
+        // 마지막 자막 종료 시점 + 250ms 패딩까지 타임라인 길이 보존
+        let min_total_samples =
+            (((max_end_ms + 250) as f64 / 1000.0) * INTERNAL_SAMPLE_RATE as f64).round() as usize;
+        if assembled.len() < min_total_samples {
+            assembled.resize(min_total_samples, 0.0);
         }
-        apply_cosine_fade(&mut pcm, INTERNAL_SAMPLE_RATE, 10.0);
+    } else {
+        let mut cursor_ms = 0u64;
 
-        let start_ms = cursor_ms;
-        let dur_ms = ((pcm.len() as f64 / INTERNAL_SAMPLE_RATE as f64) * 1000.0).round() as u64;
-        assembled.extend_from_slice(&pcm);
-        cursor_ms += dur_ms;
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let Some(ref wp) = chunk.wav_path else { continue };
+            let path = Path::new(wp);
+            if !path.exists() {
+                continue;
+            }
+            let (raw, sr) = read_wav_f32_mono(path)?;
+            let mut pcm = resample_mono(&raw, sr, INTERNAL_SAMPLE_RATE)?;
+            apply_emotion_gain_and_limiter(&mut pcm, chunk.emotion);
+            if chunk.is_monologue {
+                apply_monologue_filter(&mut pcm, INTERNAL_SAMPLE_RATE);
+            }
+            apply_cosine_fade(&mut pcm, INTERNAL_SAMPLE_RATE, 10.0);
 
-        cues.push(SubtitleCue {
-            chunk_id: chunk.chunk_id.clone(),
-            speaker_name: chunk.speaker_name.clone(),
-            start_ms,
-            end_ms: cursor_ms,
-            text: chunk.display_text.clone(),
-        });
+            let start_ms = cursor_ms;
+            let dur_ms =
+                ((pcm.len() as f64 / INTERNAL_SAMPLE_RATE as f64) * 1000.0).round() as u64;
+            assembled.extend_from_slice(&pcm);
+            cursor_ms += dur_ms;
 
-        let pause_samples = (INTERNAL_SAMPLE_RATE as usize * chunk.pause_after_ms.max(0) as usize) / 1000;
-        if pause_samples > 0 {
-            let noise = generate_comfort_noise(pause_samples, -68.0, (idx as u64 + 1) * 9973);
-            assembled.extend_from_slice(&noise);
-            cursor_ms += chunk.pause_after_ms.max(0) as u64;
+            cues.push(SubtitleCue {
+                chunk_id: chunk.chunk_id.clone(),
+                speaker_name: chunk.speaker_name.clone(),
+                start_ms,
+                end_ms: cursor_ms,
+                text: chunk.display_text.clone(),
+            });
+
+            let pause_samples =
+                (INTERNAL_SAMPLE_RATE as usize * chunk.pause_after_ms.max(0) as usize) / 1000;
+            if pause_samples > 0 {
+                let noise =
+                    generate_comfort_noise(pause_samples, -68.0, (idx as u64 + 1) * 9973);
+                assembled.extend_from_slice(&noise);
+                cursor_ms += chunk.pause_after_ms.max(0) as u64;
+            }
         }
     }
 
@@ -754,6 +986,8 @@ mod tests {
             wav_path: Some(wav.to_string_lossy().to_string()),
             prev_wav_path: None,
             actual_duration_ms: Some(500),
+            sync_start_ms: None,
+            sync_end_ms: None,
         };
 
         let first = build_or_reuse_chapter_cache(
@@ -780,6 +1014,120 @@ mod tests {
         .unwrap();
         assert!(second.reused_cache);
         assert_eq!(first.duration_ms, second.duration_ms);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn synced_subtitle_timeline_places_audio_at_exact_timestamps_and_fits_overflow() {
+        let tmp = std::env::temp_dir().join(format!("vof_sync_audio_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("chunks")).unwrap();
+
+        let pdb = DbHandle::open_project(&tmp.join("project.sqlite")).unwrap();
+        let mut conn = pdb.conn.blocking_lock();
+        seed_demo_fairy_tale(&mut conn).unwrap();
+
+        // Cue 1: 1000ms..2000ms 슬롯인데 WAV는 1800ms(오버플로우) → 자동 피치 보존 압축되어 Cue 2를 침범하지 않아야 함
+        let wav1 = tmp.join("chunks/sub_1.wav");
+        let tone1: Vec<f32> = (0..(INTERNAL_SAMPLE_RATE as usize * 18 / 10))
+            .map(|i| (i as f32 * 0.08).sin() * 0.25)
+            .collect();
+        write_wav_f32_mono(&wav1, &tone1, INTERNAL_SAMPLE_RATE).unwrap();
+
+        // Cue 2: 2600ms..3600ms 슬롯, WAV 500ms → 정확히 2600ms 지점에 배치
+        let wav2 = tmp.join("chunks/sub_2.wav");
+        let tone2: Vec<f32> = (0..(INTERNAL_SAMPLE_RATE as usize / 2))
+            .map(|i| (i as f32 * 0.12).sin() * 0.25)
+            .collect();
+        write_wav_f32_mono(&wav2, &tone2, INTERNAL_SAMPLE_RATE).unwrap();
+
+        let c1 = StudioChunkDto {
+            chunk_id: "ch1_seq0001".into(),
+            chapter_idx: 1,
+            seq_idx: 1,
+            lang: "ko".into(),
+            speaker_id: "narrator".into(),
+            speaker_name: "해설자".into(),
+            speaker_color: "#94A3B8".into(),
+            speaker_confidence: 1.0,
+            emotion: EmotionTag::Neutral,
+            is_monologue: false,
+            speed_rate: 1.0,
+            pause_after_ms: 0,
+            display_text: "첫 번째 자막".into(),
+            tts_input_text: "첫 번째 자막".into(),
+            verify_ref_text: "첫 번째 자막".into(),
+            status: ChunkStatus::Passed,
+            last_cer: Some(0.0),
+            last_speaker_sim: None,
+            last_reason: None,
+            wav_path: Some(wav1.to_string_lossy().to_string()),
+            prev_wav_path: None,
+            actual_duration_ms: Some(1800),
+            sync_start_ms: Some(1000),
+            sync_end_ms: Some(2000),
+        };
+        let c2 = StudioChunkDto {
+            chunk_id: "ch1_seq0002".into(),
+            seq_idx: 2,
+            display_text: "두 번째 자막".into(),
+            tts_input_text: "두 번째 자막".into(),
+            verify_ref_text: "두 번째 자막".into(),
+            wav_path: Some(wav2.to_string_lossy().to_string()),
+            actual_duration_ms: Some(500),
+            sync_start_ms: Some(2600),
+            sync_end_ms: Some(3600),
+            ..c1.clone()
+        };
+
+        let built = build_or_reuse_chapter_cache(
+            &conn,
+            &tmp.join("chapter_cache"),
+            1,
+            "자막",
+            &[c1, c2],
+            None,
+        )
+        .unwrap();
+        assert_eq!(built.cues.len(), 2);
+        assert_eq!(built.cues[0].start_ms, 1000);
+        assert_eq!(built.cues[0].end_ms, 2000);
+        assert_eq!(built.cues[1].start_ms, 2600);
+        assert_eq!(built.cues[1].end_ms, 3600);
+        assert!(built.duration_ms >= 3800);
+
+        let (pcm, sr) = read_wav_f32_mono(&built.audio_path).unwrap();
+        assert_eq!(sr, INTERNAL_SAMPLE_RATE);
+        // 0..950ms 구간은 무음이어야 함 (Cue 1이 정확히 1000ms부터 시작)
+        let pre_peak = pcm[..(sr as usize * 95 / 100)]
+            .iter()
+            .map(|s| s.abs())
+            .fold(0.0f32, f32::max);
+        assert!(pre_peak < 1e-4, "1초 전 구간에 소리가 새어 나옴: {}", pre_peak);
+
+        // 1100..1500ms 구간에는 Cue 1 소리가 존재
+        let c1_peak = pcm[(sr as usize * 11 / 10)..(sr as usize * 15 / 10)]
+            .iter()
+            .map(|s| s.abs())
+            .fold(0.0f32, f32::max);
+        assert!(c1_peak > 0.05, "Cue 1 구간 소리 누락");
+
+        // 2350..2550ms 구간은 Cue 1 압축 완료 후 Cue 2 시작 전 무음 간격 유지
+        let gap_peak = pcm[(sr as usize * 235 / 100)..(sr as usize * 255 / 100)]
+            .iter()
+            .map(|s| s.abs())
+            .fold(0.0f32, f32::max);
+        assert!(gap_peak < 1e-3, "Cue 1이 Cue 2 직전 간격을 침범함: {}", gap_peak);
+
+        // 2700..3000ms 구간에는 Cue 2 소리가 존재
+        let c2_peak = pcm[(sr as usize * 27 / 10)..(sr as usize * 30 / 10)]
+            .iter()
+            .map(|s| s.abs())
+            .fold(0.0f32, f32::max);
+        assert!(c2_peak > 0.05, "Cue 2 구간 소리 누락");
+
+        assert_eq!(build_ffmpeg_atempo_chain(2.5), "atempo=2.0,atempo=1.2500");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

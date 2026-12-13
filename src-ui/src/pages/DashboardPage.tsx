@@ -29,6 +29,7 @@ export function DashboardPage() {
   const [pasteOpen, setPasteOpen] = useState(false);
   const [pasteTitle, setPasteTitle] = useState("");
   const [pasteBody, setPasteBody] = useState("");
+  const [pasteMode, setPasteMode] = useState<"auto" | "book" | "script" | "subtitle">("auto");
   const [busy, setBusy] = useState(false);
 
   const openProjectInWizard = async (summary: ProjectSummary, step?: 1 | 2 | 3 | 4 | 5) => {
@@ -74,7 +75,24 @@ export function DashboardPage() {
     try {
       const selected = await open({
         multiple: true,
-        filters: [{ name: "전자책 · 마크다운 · 텍스트", extensions: ["txt", "md", "markdown", "epub", "pdf"] }],
+        filters: [
+          {
+            name: "전자책 · 대본 · 자막 (SRT/VTT/ASS)",
+            extensions: [
+              "txt",
+              "md",
+              "markdown",
+              "epub",
+              "pdf",
+              "srt",
+              "vtt",
+              "ass",
+              "ssa",
+              "fountain",
+              "script",
+            ],
+          },
+        ],
       });
       if (!selected) return;
       const paths = Array.isArray(selected) ? selected : [selected];
@@ -82,7 +100,13 @@ export function DashboardPage() {
       const summary = await ipc<ProjectSummary>("create_project_from_files", { paths });
       await refreshProjects();
       await openProjectInWizard(summary, 1);
-      showToast("pass", `'${summary.title}' 문서를 정규화 Markdown(.md)으로 불러왔습니다. 1단계에서 번역 언어를 설정하거나 바로 2단계로 넘어가세요.`);
+      const toastMsg =
+        summary.book_mode === "SubtitleNarration"
+          ? `'${summary.title}' 자막을 타임코드 싱크 나레이션 모드(단일 해설자 고정)로 불러왔습니다!`
+          : summary.book_mode === "ScriptDrama"
+          ? `'${summary.title}' 대본의 화자·감정 지시를 자동 분리해 불러왔습니다!`
+          : `'${summary.title}' 문서를 정규화 Markdown(.md)으로 불러왔습니다. 1단계에서 번역 언어를 설정하거나 바로 2단계로 넘어가세요.`;
+      showToast("pass", toastMsg);
     } catch (e) {
       showToast("error", String(e));
     } finally {
@@ -92,21 +116,35 @@ export function DashboardPage() {
 
   const handleCreateFromPaste = async () => {
     if (!pasteBody.trim()) {
-      showToast("warn", "본문 텍스트를 입력해 주세요.");
+      showToast("warn", "본문, 대본 또는 자막 텍스트를 입력해 주세요.");
       return;
     }
     setBusy(true);
     try {
       const summary = await ipc<ProjectSummary>("create_project_from_pasted_text", {
-        title: pasteTitle || "붙여넣은 오디오북",
+        title:
+          pasteTitle ||
+          (pasteMode === "subtitle"
+            ? "자막 싱크 나레이션"
+            : pasteMode === "script"
+            ? "내 대본 오디오북"
+            : "붙여넣은 오디오북"),
         text: pasteBody,
+        inputMode: pasteMode,
       });
       setPasteOpen(false);
       setPasteTitle("");
       setPasteBody("");
+      setPasteMode("auto");
       await refreshProjects();
       await openProjectInWizard(summary, 2);
-      showToast("pass", "대본 분석을 마쳤습니다!");
+      const msg =
+        summary.book_mode === "SubtitleNarration"
+          ? "자막 타임코드 싱크 나레이션(단일 해설자 고정)으로 불러왔습니다!"
+          : summary.book_mode === "ScriptDrama"
+          ? "대본 화자·감정 지시를 자동 분리했습니다!"
+          : "대본 분석을 마쳤습니다!";
+      showToast("pass", msg);
     } catch (e) {
       showToast("error", String(e));
     } finally {
@@ -166,7 +204,7 @@ export function DashboardPage() {
 
       {/* 빠른 시작 3카드 */}
       <section>
-        <h1 className="text-xl font-extrabold mb-3">새 오디오북 시작하기</h1>
+        <h1 className="text-xl font-extrabold mb-3">새 오디오북 · 대본 · 자막 시작하기</h1>
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
           <button
             disabled={busy}
@@ -174,9 +212,9 @@ export function DashboardPage() {
             className="p-5 rounded-2xl bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] hover:border-[var(--color-accent-500)] text-left transition group"
           >
             <FolderOpen className="w-7 h-7 text-[var(--color-accent-500)] mb-3" />
-            <div className="font-bold text-base">내 책 파일 열기</div>
+            <div className="font-bold text-base">책 · 대본 · 자막 파일 열기</div>
             <p className="text-xs text-[var(--color-text-secondary)] mt-1">
-              .txt · .md · .epub · .pdf 지원 (자동 정규화 Markdown 변환 + 다국어 번역)
+              .txt · .md · .epub · .pdf · 대본(.fountain) · 자막(.srt/.vtt/.ass 타임코드 싱크 나레이션)
             </p>
           </button>
 
@@ -200,9 +238,9 @@ export function DashboardPage() {
             className="p-5 rounded-2xl bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] hover:border-[var(--color-accent-500)] text-left transition"
           >
             <ClipboardPaste className="w-7 h-7 text-[var(--color-status-info)] mb-3" />
-            <div className="font-bold text-base">글 복사·붙여넣기로 만들기</div>
+            <div className="font-bold text-base">글 · 대본 · 자막 붙여넣기</div>
             <p className="text-xs text-[var(--color-text-secondary)] mt-1">
-              웹소설·블로그·짧은 대본을 복사해 바로 오디오북으로 변환합니다.
+              웹소설, `화자: 대사` 대본, 또는 SRT/VTT 자막을 그대로 붙여넣어 오디오로 만듭니다.
             </p>
           </button>
         </div>
@@ -210,19 +248,54 @@ export function DashboardPage() {
 
       {pasteOpen && (
         <section className="p-5 rounded-2xl bg-[var(--color-bg-surface)] border border-[var(--color-accent-500)]/50 space-y-3">
-          <div className="font-bold">글 붙여넣기</div>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="font-bold">글 · 대본 · 자막 붙여넣기</div>
+            <div className="flex flex-wrap gap-1.5">
+              {(
+                [
+                  ["auto", "✨ 자동 감지"],
+                  ["book", "📖 일반 글/소설"],
+                  ["script", "🎭 대본 (화자: 대사)"],
+                  ["subtitle", "🎬 자막 싱크 (나레이션 고정)"],
+                ] as const
+              ).map(([m, label]) => (
+                <button
+                  key={m}
+                  onClick={() => setPasteMode(m)}
+                  className={`px-2.5 py-1 rounded-full text-xs font-bold ${
+                    pasteMode === m
+                      ? "bg-[var(--color-accent-500)] text-[#121316]"
+                      : "bg-[var(--color-bg-elevated)] text-[var(--color-text-secondary)]"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+          {pasteMode === "subtitle" && (
+            <div className="text-xs text-[var(--color-status-info)] bg-[var(--color-status-info)]/10 px-3 py-2 rounded-lg">
+              🎬 자막 모드는 대화체 화자 혼선을 막기 위해 <b>단일 해설자(나레이션)</b>로 고정되며, 원본 타임코드에 맞춰 오디오가 동기화됩니다.
+            </div>
+          )}
           <input
             value={pasteTitle}
             onChange={(e) => setPasteTitle(e.target.value)}
-            placeholder="책 제목 (예: 나의 첫 오디오북)"
+            placeholder="제목 (예: 다큐멘터리 자막 나레이션 / 단막극 대본)"
             className="w-full px-3 py-2 rounded-lg bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)] text-sm outline-none"
           />
           <textarea
-            rows={5}
+            rows={6}
             value={pasteBody}
             onChange={(e) => setPasteBody(e.target.value)}
-            placeholder={'본문이나 대사를 붙여넣어 주세요.\n예: "안녕! 오늘 날씨가 정말 좋네."'}
-            className="w-full px-3 py-2 rounded-lg bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)] text-sm outline-none"
+            placeholder={
+              pasteMode === "subtitle"
+                ? "SRT 또는 WebVTT 자막을 그대로 붙여넣어 주세요.\n예:\n1\n00:00:01,200 --> 00:00:04,500\n오늘 이야기는 깊은 숲에서 시작됩니다."
+                : pasteMode === "script"
+                ? "대본을 붙여넣어 주세요.\n예:\n해설: 비가 내리는 밤이었다.\n민수 (조용히): 정말 출발할 거야?\n유진 (화내며): 더는 기다릴 수 없어!"
+                : '소설 본문, "화자: 대사" 대본, 또는 SRT/VTT 자막을 붙여넣으면 형식을 자동 인식합니다.'
+            }
+            className="w-full px-3 py-2 rounded-lg bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)] text-sm font-mono outline-none"
           />
           <div className="flex justify-end gap-2">
             <button
@@ -236,7 +309,11 @@ export function DashboardPage() {
               onClick={handleCreateFromPaste}
               className="px-4 py-2 rounded-lg bg-[var(--color-accent-500)] text-[#121316] text-xs font-bold"
             >
-              대본 만들기 →
+              {pasteMode === "subtitle"
+                ? "싱크 나레이션 만들기 →"
+                : pasteMode === "script"
+                ? "대본 화자 분리하기 →"
+                : "프로젝트 만들기 →"}
             </button>
           </div>
         </section>

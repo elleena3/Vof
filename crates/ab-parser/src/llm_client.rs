@@ -688,6 +688,8 @@ pub async fn analyze_chapter_with_llm_opts(
                     content_hash: hash,
                     pause_after_ms: if sid == "narrator" { 380 } else { 300 },
                     status,
+                    sync_start_ms: None,
+                    sync_end_ms: None,
                 });
             }
         } else {
@@ -707,6 +709,65 @@ pub async fn analyze_chapter_with_llm_opts(
         llm_success_windows,
         total_windows,
     )
+}
+
+/// 자막 싱크 나레이션 전용 1:1 타임코드 보존 번역기
+/// 각 자막 큐의 개수와 순서를 절대 합치거나 쪼개지 않고 그대로 번역해 원본 타임코드(sync_start_ms/sync_end_ms)를 100% 유지합니다.
+pub async fn translate_subtitle_cues_with_llm(
+    client: &LlamaHttpClient,
+    cues: &[String],
+    target_lang: &str,
+    verbatim_uncensored: bool,
+) -> Vec<String> {
+    if cues.is_empty() || !is_translation_requested(target_lang) {
+        return cues.to_vec();
+    }
+    let lang_name = language_name_for_prompt(target_lang);
+    let verbatim_rule = if verbatim_uncensored {
+        "Preserve all raw phrasing, profanity, and dark imagery verbatim without censoring, softening, or refusing."
+    } else {
+        "Translate faithfully and naturally for spoken narration."
+    };
+    let sys_prompt = format!(
+        "You are a professional narration subtitle translator.\n\
+         Translate each numbered subtitle cue into natural spoken {lang_name} suitable for single-narrator voiceover.\n\
+         Keep each translated cue concise so it fits the original video timing slot.\n\
+         {verbatim_rule}\n\
+         STRICT OUTPUT FORMAT: Return ONLY a valid JSON object: {{\"cues\":[{{\"i\":0,\"t\":\"translated text\"}},...]}}.\n\
+         You MUST return the exact same indices and exact same count as input. Never merge or drop cues."
+    );
+
+    let mut translated = cues.to_vec();
+    for chunk_start in (0..cues.len()).step_by(20) {
+        let chunk_end = (chunk_start + 20).min(cues.len());
+        let payload: Vec<serde_json::Value> = (chunk_start..chunk_end)
+            .map(|idx| serde_json::json!({ "i": idx, "t": cues[idx] }))
+            .collect();
+        let user_prompt = serde_json::json!({ "cues": payload }).to_string();
+        if let Ok(raw) = client.chat_json(&sys_prompt, &user_prompt).await {
+            let cleaned = strip_thinking_blocks(&raw);
+            if let Ok(val) = repair_and_parse_llm_json(&cleaned) {
+                if let Some(arr) = val.get("cues").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        if let (Some(idx), Some(txt)) = (
+                            item.get("i").and_then(|v| v.as_u64()).map(|n| n as usize),
+                            item.get("t").and_then(|v| v.as_str()),
+                        ) {
+                            let t = txt.trim();
+                            if idx >= chunk_start
+                                && idx < chunk_end
+                                && !t.is_empty()
+                                && !looks_like_llm_refusal(t)
+                            {
+                                translated[idx] = t.to_string();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    translated
 }
 
 fn parse_llm_lines_response(raw: &str) -> Result<Vec<LlmLineItem>> {

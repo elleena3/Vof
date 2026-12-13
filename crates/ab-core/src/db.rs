@@ -11,7 +11,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 pub const CURRENT_GLOBAL_DB_VERSION: i32 = 1;
-pub const CURRENT_PROJECT_DB_VERSION: i32 = 1;
+pub const CURRENT_PROJECT_DB_VERSION: i32 = 2;
 
 #[derive(Clone)]
 pub struct DbHandle {
@@ -154,7 +154,7 @@ fn migrate_global_db(conn: &Connection, _from_ver: i32) -> Result<()> {
     Ok(())
 }
 
-fn migrate_project_db(conn: &Connection, _from_ver: i32) -> Result<()> {
+fn migrate_project_db(conn: &Connection, from_ver: i32) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS project_meta (
             key TEXT PRIMARY KEY,
@@ -227,6 +227,8 @@ fn migrate_project_db(conn: &Connection, _from_ver: i32) -> Result<()> {
             prev_wav_path TEXT,
             actual_duration_ms INTEGER,
             word_timestamps_json TEXT,
+            sync_start_ms INTEGER,
+            sync_end_ms INTEGER,
             FOREIGN KEY(chapter_idx) REFERENCES chapters(chapter_idx),
             FOREIGN KEY(speaker_id) REFERENCES characters(canonical_id)
         );
@@ -250,6 +252,21 @@ fn migrate_project_db(conn: &Connection, _from_ver: i32) -> Result<()> {
             created_at TEXT NOT NULL
         );",
     )?;
+
+    // v1 -> v2 안전 무손실 마이그레이션: 기존 프로젝트의 chunks 테이블에 자막 싱크 타임코드 컬럼 추가
+    if from_ver > 0 && from_ver < 2 {
+        let mut stmt = conn.prepare("PRAGMA table_info(chunks)")?;
+        let existing_cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .collect();
+        if !existing_cols.iter().any(|c| c == "sync_start_ms") {
+            conn.execute_batch("ALTER TABLE chunks ADD COLUMN sync_start_ms INTEGER;")?;
+        }
+        if !existing_cols.iter().any(|c| c == "sync_end_ms") {
+            conn.execute_batch("ALTER TABLE chunks ADD COLUMN sync_end_ms INTEGER;")?;
+        }
+    }
     Ok(())
 }
 
@@ -452,7 +469,7 @@ pub fn get_chapter_chunks(
                 k.is_monologue, k.speed_rate, k.pause_after_ms, k.display_text,
                 k.tts_input_text, k.verify_ref_text, k.status, k.last_cer,
                 k.last_speaker_sim, k.last_reason, k.wav_path, k.prev_wav_path,
-                k.actual_duration_ms
+                k.actual_duration_ms, k.sync_start_ms, k.sync_end_ms
          FROM chunks k JOIN characters c ON k.speaker_id = c.canonical_id
          WHERE k.chapter_idx = ?1 AND k.status IN ('AmbiguousSpeaker', 'Warning', 'NeedsManualFix', 'RetryScheduled')
          ORDER BY k.seq_idx ASC"
@@ -462,7 +479,7 @@ pub fn get_chapter_chunks(
                 k.is_monologue, k.speed_rate, k.pause_after_ms, k.display_text,
                 k.tts_input_text, k.verify_ref_text, k.status, k.last_cer,
                 k.last_speaker_sim, k.last_reason, k.wav_path, k.prev_wav_path,
-                k.actual_duration_ms
+                k.actual_duration_ms, k.sync_start_ms, k.sync_end_ms
          FROM chunks k JOIN characters c ON k.speaker_id = c.canonical_id
          WHERE k.chapter_idx = ?1
          ORDER BY k.seq_idx ASC"
@@ -494,6 +511,8 @@ pub fn get_chapter_chunks(
             wav_path: r.get(19)?,
             prev_wav_path: r.get(20)?,
             actual_duration_ms: r.get(21)?,
+            sync_start_ms: r.get(22)?,
+            sync_end_ms: r.get(23)?,
         })
     })?;
     rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)

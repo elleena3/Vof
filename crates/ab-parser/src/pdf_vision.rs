@@ -1304,6 +1304,7 @@ pub fn build_parsed_book_from_markdown(
             source_filename: Some(format!("{}.md", title)),
             raw_text: processed,
             markdown_content: ch_md,
+            pre_analyzed_lines: Vec::new(),
         });
     }
 
@@ -1315,6 +1316,7 @@ pub fn build_parsed_book_from_markdown(
         warnings: warning_msg.into_iter().collect(),
         source_format: source_format.to_string(),
         normalized_markdown,
+        book_mode_override: None,
     }
 }
 

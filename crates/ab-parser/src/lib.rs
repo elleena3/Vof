@@ -1,6 +1,7 @@
 pub mod llm_client;
 pub mod markdown_pipeline;
 pub mod pdf_vision;
+pub mod script_subtitle;
 
 use ab_core::db::content_hash_str;
 use ab_core::types::{ChunkStatus, EmotionTag, MathVerbosity};
@@ -15,6 +16,10 @@ use once_cell::sync::Lazy;
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use regex::Regex;
+use script_subtitle::{
+    looks_like_script_text, looks_like_subtitle_text, parse_script_text_to_book,
+    parse_subtitle_text_to_book,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -54,6 +59,8 @@ pub struct ParsedChapter {
     pub raw_text: String,
     #[serde(default)]
     pub markdown_content: String,
+    #[serde(default)]
+    pub pre_analyzed_lines: Vec<AnalyzedLine>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -66,6 +73,8 @@ pub struct ParsedBook {
     pub source_format: String,
     #[serde(default)]
     pub normalized_markdown: String,
+    #[serde(default)]
+    pub book_mode_override: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,6 +93,10 @@ pub struct AnalyzedLine {
     pub content_hash: String,
     pub pause_after_ms: i32,
     pub status: ChunkStatus,
+    #[serde(default)]
+    pub sync_start_ms: Option<i64>,
+    #[serde(default)]
+    pub sync_end_ms: Option<i64>,
 }
 
 /// 숫자 자연 정렬 키 (1화, 2화, ..., 10화)
@@ -435,6 +448,7 @@ pub fn parse_epub_file(path: &Path, options: &ImportOptions) -> Result<ParsedBoo
             source_filename: Some(entry_name),
             raw_text: processed,
             markdown_content: md_body,
+            pre_analyzed_lines: Vec::new(),
         });
         idx += 1;
     }
@@ -455,6 +469,7 @@ pub fn parse_epub_file(path: &Path, options: &ImportOptions) -> Result<ParsedBoo
         warnings: vec![],
         source_format: "epub".into(),
         normalized_markdown,
+        book_mode_override: None,
     })
 }
 
@@ -513,6 +528,7 @@ pub fn parse_pdf_file(path: &Path, options: &ImportOptions) -> Result<ParsedBook
             source_filename: source_fname.clone(),
             raw_text: processed,
             markdown_content: ch_md,
+            pre_analyzed_lines: Vec::new(),
         });
     }
 
@@ -534,10 +550,11 @@ pub fn parse_pdf_file(path: &Path, options: &ImportOptions) -> Result<ParsedBook
         )],
         source_format: "pdf".into(),
         normalized_markdown,
+        book_mode_override: None,
     })
 }
 
-/// 다중 .txt / .md / .epub / .pdf 통합 임포트 → 모든 형식을 정규화 Markdown(.md)으로 통일
+/// 다중 .txt / .md / .epub / .pdf / .srt / .vtt / .ass / .fountain 통합 임포트
 pub fn parse_book_files(paths: &[PathBuf], options: &ImportOptions) -> Result<ParsedBook> {
     if paths.is_empty() {
         bail!("열 파일이 선택되지 않았습니다.");
@@ -553,6 +570,48 @@ pub fn parse_book_files(paths: &[PathBuf], options: &ImportOptions) -> Result<Pa
         }
         if ext == "pdf" {
             return parse_pdf_file(&paths[0], options);
+        }
+        // 자막(.srt/.vtt/.ass/.ssa) → 타임코드 싱크 단일 해설자 나레이션 모드
+        if matches!(ext.as_str(), "srt" | "vtt" | "ass" | "ssa") {
+            let bytes = std::fs::read(&paths[0])?;
+            let (decoded, _) = decode_text_bytes(&bytes);
+            let title = paths[0]
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("자막 나레이션");
+            return parse_subtitle_text_to_book(title, &ext, &decoded, options);
+        }
+        // 대본(.fountain/.script) → 확정 화자·감정 대본 모드
+        if matches!(ext.as_str(), "fountain" | "script") {
+            let bytes = std::fs::read(&paths[0])?;
+            let (decoded, _) = decode_text_bytes(&bytes);
+            let title = paths[0]
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("대본 오디오북");
+            return Ok(parse_script_text_to_book(title, "script", &decoded, options));
+        }
+        // 단일 .txt/.md 파일도 내용이 자막 또는 대본 형식이면 자동 인식
+        if matches!(ext.as_str(), "txt" | "md" | "markdown") {
+            let bytes = std::fs::read(&paths[0])?;
+            let (decoded, _) = decode_text_bytes(&bytes);
+            let title = paths[0]
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("새 오디오북");
+            if looks_like_subtitle_text(&decoded) {
+                let fmt = if decoded.contains("[Events]") {
+                    "ass"
+                } else if decoded.trim_start_matches('\u{feff}').starts_with("WEBVTT") {
+                    "vtt"
+                } else {
+                    "srt"
+                };
+                return parse_subtitle_text_to_book(title, fmt, &decoded, options);
+            }
+            if looks_like_script_text(&decoded) {
+                return Ok(parse_script_text_to_book(title, "script", &decoded, options));
+            }
         }
     }
 
@@ -623,6 +682,7 @@ pub fn parse_book_files(paths: &[PathBuf], options: &ImportOptions) -> Result<Pa
                 source_filename: fname.clone(),
                 raw_text: processed,
                 markdown_content: sec_md,
+                pre_analyzed_lines: Vec::new(),
             });
             next_idx += 1;
         }
@@ -647,20 +707,65 @@ pub fn parse_book_files(paths: &[PathBuf], options: &ImportOptions) -> Result<Pa
         warnings,
         source_format,
         normalized_markdown,
+        book_mode_override: None,
     })
 }
 
-/// 붙여넣기 텍스트도 정규화 Markdown(.md) 파이프라인을 거치도록 통일
+/// 붙여넣기 텍스트도 정규화 Markdown(.md) 파이프라인을 거치도록 통일 (소설·대본·자막 자동 감지)
 pub fn normalize_pasted_text_to_book(
     title: &str,
     text: &str,
     options: &ImportOptions,
 ) -> ParsedBook {
+    normalize_pasted_text_with_mode(title, text, "auto", options).unwrap_or_else(|_| {
+        normalize_pasted_prose_only(title, text, options)
+    })
+}
+
+/// 입력 모드("auto" | "book" | "script" | "subtitle")에 따라 붙여넣기 텍스트를 소설/대본/자막으로 파싱
+pub fn normalize_pasted_text_with_mode(
+    title: &str,
+    text: &str,
+    input_mode: &str,
+    options: &ImportOptions,
+) -> Result<ParsedBook> {
     let clean_title = if title.trim().is_empty() {
-        "내 오디오북".to_string()
+        match input_mode {
+            "subtitle" => "자막 나레이션".to_string(),
+            "script" => "내 대본 오디오북".to_string(),
+            _ => "내 오디오북".to_string(),
+        }
     } else {
         title.trim().to_string()
     };
+
+    let mode_norm = input_mode.trim().to_lowercase();
+    if mode_norm == "subtitle" || (mode_norm == "auto" && looks_like_subtitle_text(text)) {
+        let fmt = if text.contains("[Events]") && text.contains("Dialogue:") {
+            "ass"
+        } else if text.trim_start_matches('\u{feff}').starts_with("WEBVTT") {
+            "vtt"
+        } else {
+            "srt"
+        };
+        return parse_subtitle_text_to_book(&clean_title, fmt, text, options);
+    }
+    if mode_norm == "script" || (mode_norm == "auto" && looks_like_script_text(text)) {
+        return Ok(parse_script_text_to_book(
+            &clean_title,
+            "script",
+            text,
+            options,
+        ));
+    }
+    Ok(normalize_pasted_prose_only(&clean_title, text, options))
+}
+
+fn normalize_pasted_prose_only(
+    clean_title: &str,
+    text: &str,
+    options: &ImportOptions,
+) -> ParsedBook {
     let md_clean = clean_pdf_markdown(text);
     let sections = split_markdown_into_chapters(&md_clean, "1장. 붙여넣은 글");
     let mut chapters = Vec::new();
@@ -683,16 +788,18 @@ pub fn normalize_pasted_text_to_book(
             source_filename: None,
             raw_text: processed,
             markdown_content: ch_md,
+            pre_analyzed_lines: Vec::new(),
         });
     }
-    let normalized_markdown = assemble_book_markdown(&clean_title, "직접 입력", &md_sections);
+    let normalized_markdown = assemble_book_markdown(clean_title, "직접 입력", &md_sections);
     ParsedBook {
-        title: clean_title,
+        title: clean_title.to_string(),
         author: "직접 입력".into(),
         chapters,
         warnings: vec![],
         source_format: "pasted".into(),
         normalized_markdown,
+        book_mode_override: None,
     }
 }
 
@@ -865,6 +972,8 @@ pub fn analyze_chapter_rule_based(
             content_hash: hash,
             pause_after_ms: pause_ms,
             status,
+            sync_start_ms: None,
+            sync_end_ms: None,
         });
     }
 

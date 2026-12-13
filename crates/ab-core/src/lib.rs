@@ -146,7 +146,50 @@ mod tests {
         assert!(types::is_version_newer("0.3.1", "v0.4.0"));
         assert!(types::is_version_newer("0.4.0", "0.4.1"));
         assert!(types::is_version_newer("0.4.9", "0.5.0"));
+        assert!(types::is_version_newer("0.5.0", "0.6.0"));
         assert!(!types::is_version_newer("0.4.1", "v0.4.1"));
         assert!(!types::is_version_newer("0.4.1", "v0.4.0"));
+    }
+
+    #[test]
+    fn project_db_v1_to_v2_migration_adds_sync_columns() {
+        let tmp = std::env::temp_dir().join(format!("vof_mig_v2_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("project.sqlite");
+
+        // 구버전(v1) DB 시뮬레이션 (sync_start_ms / sync_end_ms 컬럼 없음)
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE chapters (chapter_idx INTEGER PRIMARY KEY, title TEXT NOT NULL, is_included INTEGER NOT NULL DEFAULT 1, source_filename TEXT);
+                 CREATE TABLE characters (canonical_id TEXT PRIMARY KEY, display_name TEXT NOT NULL, aliases_json TEXT NOT NULL, role_type TEXT NOT NULL, gender TEXT NOT NULL, age_band TEXT NOT NULL, color_hex TEXT NOT NULL, voice_prompt TEXT NOT NULL, anchor_wav_path TEXT NOT NULL, anchor_transcript TEXT NOT NULL, anchor_embedding BLOB, intense_anchor_path TEXT, soft_anchor_path TEXT, preset_fallback TEXT, fixed_seed INTEGER NOT NULL, is_locked INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE chunks (chunk_id TEXT PRIMARY KEY, chapter_idx INTEGER NOT NULL, seq_idx INTEGER NOT NULL, lang TEXT NOT NULL, speaker_id TEXT NOT NULL, speaker_confidence REAL NOT NULL, emotion TEXT NOT NULL, is_monologue INTEGER NOT NULL DEFAULT 0, continuation INTEGER NOT NULL DEFAULT 0, speed_rate REAL NOT NULL DEFAULT 1.0, pause_after_ms INTEGER NOT NULL DEFAULT 300, display_text TEXT NOT NULL, tts_input_text TEXT NOT NULL, verify_ref_text TEXT NOT NULL, content_hash TEXT NOT NULL, status TEXT NOT NULL, retry_count INTEGER NOT NULL DEFAULT 0, last_cer REAL, last_speaker_sim REAL, last_reason TEXT, wav_path TEXT, prev_wav_path TEXT, actual_duration_ms INTEGER, word_timestamps_json TEXT);
+                 INSERT INTO chapters VALUES (1, '1장', 1, NULL);
+                 INSERT INTO characters VALUES ('narrator', '해설자', '[]', 'Narrator', 'Neutral', 'Adult', '#94A3B8', '', '', '', NULL, NULL, NULL, NULL, 101, 1);
+                 INSERT INTO chunks (chunk_id, chapter_idx, seq_idx, lang, speaker_id, speaker_confidence, emotion, display_text, tts_input_text, verify_ref_text, content_hash, status)
+                 VALUES ('ch1_seq0001', 1, 1, 'ko', 'narrator', 0.95, 'Neutral', '기존 문장', '기존 문장', '기존 문장', 'abc', 'Pending');
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+
+        // v2로 열면 자동 마이그레이션 후 기존 청크 조회 및 싱크 타임코드 저장 가능
+        let pdb = db::DbHandle::open_project(&db_path).unwrap();
+        {
+            let conn = pdb.conn.blocking_lock();
+            let chunks = db::get_chapter_chunks(&conn, 1, false).unwrap();
+            assert_eq!(chunks.len(), 1);
+            assert_eq!(chunks[0].sync_start_ms, None);
+            assert_eq!(chunks[0].sync_end_ms, None);
+            conn.execute(
+                "UPDATE chunks SET sync_start_ms = 1200, sync_end_ms = 4800 WHERE chunk_id = 'ch1_seq0001'",
+                [],
+            )
+            .unwrap();
+            let updated = db::get_chapter_chunks(&conn, 1, false).unwrap();
+            assert_eq!(updated[0].sync_start_ms, Some(1200));
+            assert_eq!(updated[0].sync_end_ms, Some(4800));
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

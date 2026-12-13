@@ -241,6 +241,8 @@ export interface StudioChunkDto {
   wav_path: string | null;
   prev_wav_path: string | null;
   actual_duration_ms: number | null;
+  sync_start_ms?: number | null;
+  sync_end_ms?: number | null;
 }
 
 export interface GlobalVoiceDto {

@@ -54,6 +54,8 @@ pub enum CpuNoiseMode {
 pub enum BookMode {
     SingleNarrator,
     MultiSpeakerDrama,
+    ScriptDrama,
+    SubtitleNarration,
 }
 
 impl BookMode {
@@ -61,6 +63,8 @@ impl BookMode {
         match self {
             Self::SingleNarrator => "SingleNarrator",
             Self::MultiSpeakerDrama => "MultiSpeakerDrama",
+            Self::ScriptDrama => "ScriptDrama",
+            Self::SubtitleNarration => "SubtitleNarration",
         }
     }
 }
@@ -455,6 +459,10 @@ pub struct StudioChunkDto {
     pub wav_path: Option<String>,
     pub prev_wav_path: Option<String>,
     pub actual_duration_ms: Option<i64>,
+    #[serde(default)]
+    pub sync_start_ms: Option<i64>,
+    #[serde(default)]
+    pub sync_end_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

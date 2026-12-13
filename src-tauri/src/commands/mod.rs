@@ -21,17 +21,19 @@ use ab_core::system_guards::{
 use ab_core::types::{
     AppEvent, AppUpdateInfo, BookMode, ChapterDto, CharacterDto, ChunkStatus, ComputeDevicePolicy,
     CpuNoiseMode, DoctorCheck, DoctorReport, EmotionTag, ExportMode, GlobalVoiceDto,
-    ModelCatalogItem, ModelInstallState, ModelRole, ModelSpec, PipelineMode, ProjectSummary,
-    StudioChunkDto, SystemProfile,
+    MathVerbosity, ModelCatalogItem, ModelInstallState, ModelRole, ModelSpec, PipelineMode,
+    ProjectSummary, StudioChunkDto, SystemProfile,
 };
 use ab_downloader::{
     build_http_client, catalog_engine_packs, delete_model_files, download_and_extract_engine_pack,
     download_model_spec, dry_run_validate_custom_model, recommended_engine_pack_ids,
     EnginePackInfo,
 };
+use ab_math::{convert_text_math_to_korean, normalize_math_for_verification};
 use ab_parser::llm_client::{
     analyze_chapter_with_llm, analyze_chapter_with_llm_opts, is_translation_requested,
-    LlamaServerHandle, LlamaServerLaunchConfig, LlmAnalysisOptions,
+    translate_subtitle_cues_with_llm, LlamaServerHandle, LlamaServerLaunchConfig,
+    LlmAnalysisOptions,
 };
 use ab_parser::markdown_pipeline::clean_pdf_markdown;
 use ab_parser::pdf_vision::{
@@ -41,7 +43,7 @@ use ab_parser::pdf_vision::{
     PdfVisionProtocol, RenderedPdfPage,
 };
 use ab_parser::{
-    analyze_chapter_rule_based, normalize_pasted_text_to_book, parse_book_files, ImportOptions,
+    analyze_chapter_rule_based, normalize_pasted_text_with_mode, parse_book_files, ImportOptions,
     ParsedBook,
 };
 use ab_profiler::evaluate_model_compatibility;
@@ -1256,6 +1258,9 @@ async fn persist_parsed_book(
         let _ = std::fs::write(ch_md_path, md_src);
     }
 
+    let is_subtitle_narration =
+        book.book_mode_override.as_deref() == Some(BookMode::SubtitleNarration.as_str());
+
     let pdb = DbHandle::open_project(&workspace_dir.join("project.sqlite")).map_err(err_str)?;
     {
         let mut conn = pdb.conn.lock().await;
@@ -1269,12 +1274,25 @@ async fn persist_parsed_book(
 
         let tx = conn.transaction().map_err(|e| e.to_string())?;
 
-        let defaults = [
-            ("narrator", "해설자", "Narrator", "Neutral", "Adult", "#94A3B8", 101i64),
-            ("unknown_speaker", "확인 필요 화자", "Main", "Neutral", "Adult", "#60A5FA", 202i64),
-            ("system_voice", "시스템", "SystemVoice", "Neutral", "Adult", "#34D399", 303i64),
-        ];
-        for (id, name, role, g, age, color, seed) in defaults {
+        // 자막 싱크 나레이션 모드는 목소리 일관성을 위해 단일 해설자(narrator)만 등록
+        let defaults: &[(&str, &str, &str, &str, &str, &str, i64)] = if is_subtitle_narration {
+            &[(
+                "narrator",
+                "해설자 (자막 나레이션)",
+                "Narrator",
+                "Neutral",
+                "Adult",
+                "#94A3B8",
+                101i64,
+            )]
+        } else {
+            &[
+                ("narrator", "해설자", "Narrator", "Neutral", "Adult", "#94A3B8", 101i64),
+                ("unknown_speaker", "확인 필요 화자", "Main", "Neutral", "Adult", "#60A5FA", 202i64),
+                ("system_voice", "시스템", "SystemVoice", "Neutral", "Adult", "#34D399", 303i64),
+            ]
+        };
+        for &(id, name, role, g, age, color, seed) in defaults {
             tx.execute(
                 "INSERT OR IGNORE INTO characters (
                     canonical_id, display_name, aliases_json, role_type, gender, age_band,
@@ -1285,6 +1303,7 @@ async fn persist_parsed_book(
             .map_err(|e| e.to_string())?;
         }
 
+        let mut custom_char_idx = 0usize;
         for ch in &book.chapters {
             tx.execute(
                 "INSERT INTO chapters (chapter_idx, title, is_included, source_filename)
@@ -1298,21 +1317,59 @@ async fn persist_parsed_book(
             )
             .map_err(|e| e.to_string())?;
 
-            let lines = analyze_chapter_rule_based(&ch.raw_text, options, &[]);
+            let owned_lines;
+            let lines = if !ch.pre_analyzed_lines.is_empty() {
+                &ch.pre_analyzed_lines
+            } else {
+                owned_lines = analyze_chapter_rule_based(&ch.raw_text, options, &[]);
+                &owned_lines
+            };
+
             for (i, line) in lines.iter().enumerate() {
+                let effective_speaker_id = if is_subtitle_narration {
+                    "narrator"
+                } else {
+                    line.speaker_id.as_str()
+                };
+                if !is_subtitle_narration
+                    && effective_speaker_id != "narrator"
+                    && effective_speaker_id != "unknown_speaker"
+                    && effective_speaker_id != "system_voice"
+                {
+                    let color = SPEAKER_PALETTE[custom_char_idx % SPEAKER_PALETTE.len()];
+                    let inserted = tx
+                        .execute(
+                            "INSERT OR IGNORE INTO characters (
+                                canonical_id, display_name, aliases_json, role_type, gender, age_band,
+                                color_hex, voice_prompt, anchor_wav_path, anchor_transcript, fixed_seed, is_locked
+                             ) VALUES (?1, ?2, '[]', 'Main', 'Neutral', 'Adult', ?3, '', '', '', ?4, 0)",
+                            params![
+                                effective_speaker_id,
+                                line.speaker_name,
+                                color,
+                                1000i64 + (custom_char_idx as i64) * 37
+                            ],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    if inserted > 0 {
+                        custom_char_idx += 1;
+                    }
+                }
+
                 let cid = format!("ch{}_seq{:04}", ch.chapter_idx, i + 1);
                 tx.execute(
                     "INSERT INTO chunks (
                         chunk_id, chapter_idx, seq_idx, lang, speaker_id, speaker_confidence,
                         emotion, is_monologue, continuation, speed_rate, pause_after_ms,
-                        display_text, tts_input_text, verify_ref_text, content_hash, status
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 1.0, ?9, ?10, ?11, ?12, ?13, ?14)",
+                        display_text, tts_input_text, verify_ref_text, content_hash, status,
+                        sync_start_ms, sync_end_ms
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 1.0, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                     params![
                         cid,
                         ch.chapter_idx,
                         (i + 1) as i32,
                         line.lang,
-                        line.speaker_id,
+                        effective_speaker_id,
                         line.speaker_confidence,
                         line.emotion.as_str(),
                         if line.is_monologue { 1 } else { 0 },
@@ -1322,6 +1379,8 @@ async fn persist_parsed_book(
                         line.verify_ref_text,
                         line.content_hash,
                         line.status.as_str(),
+                        line.sync_start_ms,
+                        line.sync_end_ms,
                     ],
                 )
                 .map_err(|e| e.to_string())?;
@@ -1330,15 +1389,19 @@ async fn persist_parsed_book(
         tx.commit().map_err(|e| e.to_string())?;
     }
 
+    let final_book_mode = book.book_mode_override.unwrap_or_else(|| {
+        if options.single_narrator {
+            BookMode::SingleNarrator.as_str().into()
+        } else {
+            BookMode::MultiSpeakerDrama.as_str().into()
+        }
+    });
+
     let summary = ProjectSummary {
         project_id,
         title: book.title,
         author: book.author,
-        book_mode: if options.single_narrator {
-            BookMode::SingleNarrator.as_str().into()
-        } else {
-            BookMode::MultiSpeakerDrama.as_str().into()
-        },
+        book_mode: final_book_mode,
         workspace_dir: workspace_dir.to_string_lossy().to_string(),
         cover_path: None,
         current_step: 2,
@@ -1454,10 +1517,12 @@ pub async fn create_project_from_pasted_text(
     state: State<'_, AppState>,
     title: String,
     text: String,
+    input_mode: Option<String>,
     options: Option<ImportOptions>,
 ) -> Result<ProjectSummary, String> {
     let opts = options.unwrap_or_default();
-    let book = normalize_pasted_text_to_book(&title, &text, &opts);
+    let mode = input_mode.as_deref().unwrap_or("auto");
+    let book = normalize_pasted_text_with_mode(&title, &text, mode, &opts).map_err(err_str)?;
     persist_parsed_book(&state, book, &opts).await
 }
 
@@ -1570,13 +1635,19 @@ pub async fn analyze_project_with_llm(
     let llm_spec = state.resolve_installed_model_for_role(ModelRole::LlmAnalysis).await;
     let (gpu_bin, cpu_bin_opt) = state.resolve_llama_binaries();
 
-    let single_narrator = {
+    let (single_narrator, is_subtitle_narration) = {
         let gconn = state.global_db.conn.lock().await;
         list_projects_index(&gconn)
             .ok()
             .and_then(|list| list.into_iter().find(|p| p.project_id == project_id))
-            .map(|p| p.book_mode == BookMode::SingleNarrator.as_str())
-            .unwrap_or(false)
+            .map(|p| {
+                let is_sub = p.book_mode == BookMode::SubtitleNarration.as_str();
+                (
+                    p.book_mode == BookMode::SingleNarrator.as_str() || is_sub,
+                    is_sub,
+                )
+            })
+            .unwrap_or((false, false))
     };
 
     let (chapters, existing_chars, saved_target_lang, saved_verbatim) = {
@@ -1598,6 +1669,17 @@ pub async fn analyze_project_with_llm(
         )
     };
 
+    let eff_target_lang = target_lang
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(saved_target_lang);
+
+    if is_subtitle_narration && !is_translation_requested(&eff_target_lang) {
+        return Err(
+            "자막 싱크 나레이션 모드는 목소리 일관성과 원본 타임코드 유지를 위해 단일 해설자로 고정되어 있습니다. 다른 언어로 번역 나레이션을 만들려면 목표 언어를 선택한 뒤 실행해 주세요."
+                .into(),
+        );
+    }
+
     let (Some(spec), Some(cpu_bin)) = (llm_spec, cpu_bin_opt) else {
         return Err(
             "설치된 책 분석 AI(LLM) 모델이 없습니다. [모델 허브]에서 Huihui-Gemma-4-12B 또는 Qwen3.5를 내려받거나 현재 규칙 기반 분석 결과를 그대로 사용해 주세요."
@@ -1605,9 +1687,6 @@ pub async fn analyze_project_with_llm(
         );
     };
 
-    let eff_target_lang = target_lang
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(saved_target_lang);
     // Huihui-Gemma-4-12B-abliterated 등 검열 제거 모델 사용 시 기본값으로 본문 그대로/무검열 모드 활성화
     let eff_verbatim = verbatim_uncensored.unwrap_or_else(|| {
         if spec.uncensored_verbatim {
@@ -1679,6 +1758,81 @@ pub async fn analyze_project_with_llm(
     };
 
     for ch in chapters.iter().filter(|c| c.is_included) {
+        // 자막 싱크 나레이션 모드: 1:1 큐 순서 + 타임코드(sync_start_ms/sync_end_ms) + 단일 해설자 100% 보존 번역
+        if is_subtitle_narration {
+            let cur_chunks = {
+                let conn = pdb.conn.lock().await;
+                get_chapter_chunks(&conn, ch.chapter_idx, false).map_err(err_str)?
+            };
+            if cur_chunks.is_empty() {
+                continue;
+            }
+            let orig_texts: Vec<String> = cur_chunks.iter().map(|c| c.display_text.clone()).collect();
+            let t0 = std::time::Instant::now();
+            let _ = app.emit(
+                "voxforge-event",
+                AppEvent::LlmPrefillHeartbeat {
+                    chapter_idx: ch.chapter_idx,
+                    elapsed_sec: 0,
+                    phase: format!("translating_{}", eff_target_lang),
+                },
+            );
+            let translated_texts = translate_subtitle_cues_with_llm(
+                &client,
+                &orig_texts,
+                &eff_target_lang,
+                eff_verbatim,
+            )
+            .await;
+            let _ = app.emit(
+                "voxforge-event",
+                AppEvent::LlmPrefillHeartbeat {
+                    chapter_idx: ch.chapter_idx,
+                    elapsed_sec: t0.elapsed().as_secs(),
+                    phase: "completed".into(),
+                },
+            );
+
+            let mut conn = pdb.conn.lock().await;
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            for (chunk, tr_txt) in cur_chunks.iter().zip(translated_texts.iter()) {
+                let tts_in = if eff_target_lang == "ko" {
+                    convert_text_math_to_korean(tr_txt, MathVerbosity::Natural)
+                } else {
+                    tr_txt.clone()
+                };
+                let verify_ref = if eff_target_lang == "ko" {
+                    normalize_math_for_verification(&tts_in)
+                } else {
+                    tts_in.clone()
+                };
+                let hash = content_hash_str(&format!(
+                    "{:?}:{:?}:{}",
+                    chunk.sync_start_ms, chunk.sync_end_ms, tts_in
+                ));
+                tx.execute(
+                    "UPDATE chunks
+                     SET lang = ?1, speaker_id = 'narrator', display_text = ?2,
+                         tts_input_text = ?3, verify_ref_text = ?4, content_hash = ?5,
+                         status = 'Pending', wav_path = NULL
+                     WHERE chunk_id = ?6",
+                    params![
+                        eff_target_lang,
+                        tr_txt,
+                        tts_in,
+                        verify_ref,
+                        hash,
+                        chunk.chunk_id
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+                total_chunks += 1;
+            }
+            tx.commit().map_err(|e| e.to_string())?;
+            analyzed_chapters += 1;
+            continue;
+        }
+
         // 정규화 Markdown(.md) 파일이 있으면 최우선 입력으로 사용 (PDF/EPUB 구조 손실 방지 + 반복 번역 시 원문 기준 유지!)
         let ch_md_path = chapters_md_dir.join(format!("ch{:03}.md", ch.chapter_idx));
         let (source_text, is_md) = if ch_md_path.exists() {
@@ -2625,6 +2779,21 @@ pub async fn start_build_pipeline(
         })?;
         total_dur_ms += dur_ms;
         synthesized_paths.push((chunk.clone(), wav_path.clone()));
+
+        if best_reason.is_none() {
+            if let (Some(s_ms), Some(e_ms)) = (chunk.sync_start_ms, chunk.sync_end_ms) {
+                let slot_ms = (e_ms - s_ms).max(200);
+                if dur_ms > slot_ms + 250 {
+                    let tempo = (dur_ms as f64 / slot_ms as f64).clamp(1.0, 2.2);
+                    best_reason = Some(format!(
+                        "자막 슬롯({:.1}초) 대비 발화 {:.1}초 → 내보내기 시 약 {:.2}x 피치 보존 자동 싱크 맞춤",
+                        slot_ms as f64 / 1000.0,
+                        dur_ms as f64 / 1000.0,
+                        tempo
+                    ));
+                }
+            }
+        }
 
         {
             let conn = pdb.conn.lock().await;

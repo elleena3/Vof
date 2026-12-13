@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "ab-audio"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ab-core",
  "anyhow",
@@ -20,7 +20,7 @@ dependencies = [
 
 [[package]]
 name = "ab-bench"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -32,7 +32,7 @@ dependencies = [
 
 [[package]]
 name = "ab-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -50,7 +50,7 @@ dependencies = [
 
 [[package]]
 name = "ab-downloader"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ab-core",
  "anyhow",
@@ -70,7 +70,7 @@ dependencies = [
 
 [[package]]
 name = "ab-math"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ab-core",
  "once_cell",
@@ -79,7 +79,7 @@ dependencies = [
 
 [[package]]
 name = "ab-parser"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ab-core",
  "ab-math",
@@ -101,7 +101,7 @@ dependencies = [
 
 [[package]]
 name = "ab-profiler"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ab-core",
  "anyhow",
@@ -114,7 +114,7 @@ dependencies = [
 
 [[package]]
 name = "ab-tts"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ab-core",
  "anyhow",
@@ -130,7 +130,7 @@ dependencies = [
 
 [[package]]
 name = "ab-verifier"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ab-core",
  "ab-downloader",
@@ -5679,7 +5679,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "voxforge-app"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ab-audio",
  "ab-bench",
