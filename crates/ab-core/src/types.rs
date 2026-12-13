@@ -360,7 +360,29 @@ pub struct AppUpdateInfo {
     pub latest_version: Option<String>,
     pub release_notes: Option<String>,
     pub published_at: Option<String>,
+    #[serde(default)]
+    pub download_url: Option<String>,
+    #[serde(default)]
+    pub html_url: Option<String>,
     pub pending_after_job: bool,
+}
+
+/// SemVer 비교 ("0.4.0" vs "v0.4.1" -> true)
+pub fn is_version_newer(current: &str, candidate: &str) -> bool {
+    let parse = |s: &str| -> (u64, u64, u64) {
+        let core = s
+            .trim()
+            .trim_start_matches(['v', 'V'])
+            .split(['-', '+'])
+            .next()
+            .unwrap_or("0");
+        let mut parts = core.split('.');
+        let major = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+        let minor = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+        let patch = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+        (major, minor, patch)
+    };
+    parse(candidate) > parse(current)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

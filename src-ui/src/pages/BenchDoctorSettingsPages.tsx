@@ -356,18 +356,62 @@ export function SettingsPage() {
     toggleExpertMode,
     updateInfo,
     setUpdateInfo,
+    updateDownloadProgress,
+    setUpdateDownloadProgress,
     showToast,
   } = useAppStore();
 
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+
   const checkUpdate = async () => {
+    setCheckingUpdate(true);
     try {
       const info = await ipc<AppUpdateInfo>("check_app_update_manual");
       setUpdateInfo(info);
-      showToast("info", `업데이트 상태: ${info.status}`);
+      if (info.status === "UpdateAvailable" && info.latest_version) {
+        showToast(
+          "pass",
+          `새 버전 v${info.latest_version} 업데이트가 있습니다! [지금 업데이트]를 눌러 설치하세요.`
+        );
+      } else if (info.status === "UpToDate") {
+        showToast("pass", `이미 최신 버전(v${info.current_version})을 사용 중입니다.`);
+      } else if (info.status === "Offline") {
+        showToast("warn", "인터넷 연결을 확인해 주세요 (GitHub 업데이트 서버 접속 불가).");
+      } else {
+        showToast("warn", info.release_notes ?? `업데이트 확인 상태: ${info.status}`);
+      }
     } catch (e) {
       showToast("error", String(e));
+    } finally {
+      setCheckingUpdate(false);
     }
   };
+
+  const handleInstallUpdate = async () => {
+    setInstallingUpdate(true);
+    setUpdateDownloadProgress({ downloadedBytes: 0, totalBytes: 0 });
+    try {
+      showToast("info", "최신 Windows 설치 파일을 다운로드하고 있습니다...");
+      const msg = await ipc<string>("install_app_update", { deferIfBusy: true });
+      showToast("pass", msg);
+    } catch (e) {
+      showToast("error", String(e));
+    } finally {
+      setInstallingUpdate(false);
+      setUpdateDownloadProgress(null);
+    }
+  };
+
+  const updatePct =
+    updateDownloadProgress && updateDownloadProgress.totalBytes > 0
+      ? Math.min(
+          100,
+          Math.round(
+            (updateDownloadProgress.downloadedBytes / updateDownloadProgress.totalBytes) * 100
+          )
+        )
+      : 0;
 
   return (
     <div className="p-6 max-w-4xl mx-auto space-y-5">
@@ -379,28 +423,63 @@ export function SettingsPage() {
       <section className="p-5 rounded-2xl bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <div className="font-bold">VoxForge-RS v{updateInfo?.current_version ?? "0.4.0"}</div>
-            <div className="text-xs text-[var(--color-text-secondary)]">
-              {updateInfo?.release_notes ?? "GitHub Releases 기반 자동/수동 업데이트를 지원합니다."}
+            <div className="font-bold flex items-center gap-2">
+              <span>VoxForge-RS v{updateInfo?.current_version ?? "0.4.1"}</span>
+              {updateInfo?.status === "UpToDate" && (
+                <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-[var(--color-status-pass)]/15 text-[var(--color-status-pass)]">
+                  ✓ 최신 버전
+                </span>
+              )}
+              {updateInfo?.status === "UpdateAvailable" && updateInfo.latest_version && (
+                <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-[var(--color-accent-soft)] text-[var(--color-accent-500)]">
+                  ✨ v{updateInfo.latest_version} 출시됨
+                </span>
+              )}
+            </div>
+            <div className="text-xs text-[var(--color-text-secondary)] mt-0.5 whitespace-pre-line">
+              {updateInfo?.release_notes ??
+                "GitHub Releases(elleena3/Vof)에서 최신 버전을 자동으로 확인하고 1클릭 업데이트합니다."}
             </div>
           </div>
           <div className="flex gap-2">
             <button
+              disabled={checkingUpdate || installingUpdate}
               onClick={checkUpdate}
               className="px-3.5 py-2 rounded-xl bg-[var(--color-bg-elevated)] border border-[var(--color-border-strong)] text-xs font-bold flex items-center gap-1.5"
             >
-              <RefreshCw className="w-3.5 h-3.5" /> 지금 업데이트 확인
+              <RefreshCw className={`w-3.5 h-3.5 ${checkingUpdate ? "animate-spin" : ""}`} />
+              {checkingUpdate ? "확인 중..." : "지금 업데이트 확인"}
             </button>
             {updateInfo?.status === "UpdateAvailable" && (
               <button
-                onClick={() => ipc("install_app_update", { deferIfBusy: true })}
+                disabled={installingUpdate}
+                onClick={handleInstallUpdate}
                 className="px-4 py-2 rounded-xl bg-[var(--color-accent-500)] text-[#121316] text-xs font-extrabold flex items-center gap-1"
               >
-                <Download className="w-3.5 h-3.5" /> 지금 업데이트
+                <Download className="w-3.5 h-3.5" />
+                {installingUpdate ? "다운로드 중..." : "지금 업데이트"}
               </button>
             )}
           </div>
         </div>
+
+        {installingUpdate && updateDownloadProgress && (
+          <div className="space-y-1 pt-2 border-t border-[var(--color-border-subtle)]">
+            <div className="flex justify-between text-[11px] font-mono text-[var(--color-accent-500)]">
+              <span>최신 설치 파일 다운로드 중...</span>
+              <span>
+                {updatePct}% ({(updateDownloadProgress.downloadedBytes / 1e6).toFixed(1)} /{" "}
+                {(updateDownloadProgress.totalBytes / 1e6).toFixed(1)} MB)
+              </span>
+            </div>
+            <div className="w-full h-2 rounded-full bg-[var(--color-bg-elevated)] overflow-hidden">
+              <div
+                className="h-full bg-[var(--color-accent-500)] transition-all"
+                style={{ width: `${updatePct}%` }}
+              />
+            </div>
+          </div>
+        )}
       </section>
 
       {/* 2. 화면 · 접근성 · 가변 연산 정책 */}

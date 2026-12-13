@@ -691,6 +691,158 @@ pub fn dry_run_validate_custom_model(
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GithubReleaseInfo {
+    pub version: String,
+    pub tag_name: String,
+    pub release_notes: Option<String>,
+    pub published_at: Option<String>,
+    pub html_url: Option<String>,
+    pub installer_download_url: Option<String>,
+    pub installer_asset_name: Option<String>,
+}
+
+/// GitHub Releases API JSON에서 최신 버전·릴리스 노트·Windows x64 NSIS 설치파일 URL 추출
+pub fn parse_github_release_json(val: &serde_json::Value) -> Result<GithubReleaseInfo> {
+    let tag_name = val
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("GitHub Release 응답에 tag_name이 없습니다."))?;
+
+    let version = tag_name.trim_start_matches(['v', 'V']).to_string();
+    let release_notes = val
+        .get("body")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let published_at = val
+        .get("published_at")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let html_url = val
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    let mut installer_download_url: Option<String> = None;
+    let mut installer_asset_name: Option<String> = None;
+    if let Some(assets) = val.get("assets").and_then(|v| v.as_array()) {
+        // 1순위: *_x64-setup.exe (NSIS 정식 설치 파일), 2순위: 임의 .exe
+        let preferred = assets
+            .iter()
+            .find(|a| {
+                a.get("name")
+                    .and_then(|n| n.as_str())
+                    .map_or(false, |n| n.to_lowercase().ends_with("x64-setup.exe"))
+            })
+            .or_else(|| {
+                assets.iter().find(|a| {
+                    a.get("name")
+                        .and_then(|n| n.as_str())
+                        .map_or(false, |n| n.to_lowercase().ends_with(".exe"))
+                })
+            });
+        if let Some(asset) = preferred {
+            installer_asset_name = asset
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            installer_download_url = asset
+                .get("browser_download_url")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+        }
+    }
+
+    Ok(GithubReleaseInfo {
+        version,
+        tag_name,
+        release_notes,
+        published_at,
+        html_url,
+        installer_download_url,
+        installer_asset_name,
+    })
+}
+
+/// GitHub Releases 최신 릴리스 라이브 조회 (Tauri 서명 키 미설정 빌드에서도 즉시 동작)
+pub async fn fetch_github_latest_release(repo_slug: &str) -> Result<GithubReleaseInfo> {
+    let client = reqwest::Client::builder()
+        .user_agent("VoxForge-RS/0.4")
+        .connect_timeout(std::time::Duration::from_secs(12))
+        .timeout(std::time::Duration::from_secs(20))
+        .build()?;
+    let url = format!("https://api.github.com/repos/{}/releases/latest", repo_slug);
+    let resp = client
+        .get(&url)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .context("GitHub Releases API 연결 실패")?
+        .error_for_status()
+        .context("GitHub Releases API HTTP 오류")?;
+    let val: serde_json::Value = resp.json().await?;
+    parse_github_release_json(&val)
+}
+
+/// Windows NSIS 설치 파일(.exe) 스트리밍 다운로드 + PE("MZ") 매직 바이트 무결성 검증
+pub async fn download_windows_installer_exe(
+    url: &str,
+    dest_exe_path: &Path,
+    mut on_progress: impl FnMut(u64, u64),
+) -> Result<PathBuf> {
+    if let Some(parent) = dest_exe_path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let client = build_http_client(None)?;
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .context("설치 파일 다운로드 연결 실패")?
+        .error_for_status()
+        .context("설치 파일 HTTP 오류")?;
+
+    let total_bytes = resp.content_length().unwrap_or(0);
+    let part_path = make_part_path(dest_exe_path);
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&part_path)
+        .await?;
+
+    let mut stream = resp.bytes_stream();
+    let mut downloaded = 0u64;
+    let mut last_emit = Instant::now();
+    while let Some(chunk) = stream.next().await {
+        let data = chunk?;
+        file.write_all(&data).await?;
+        downloaded += data.len() as u64;
+        if last_emit.elapsed().as_millis() >= 200 || (total_bytes > 0 && downloaded >= total_bytes)
+        {
+            last_emit = Instant::now();
+            on_progress(downloaded, total_bytes.max(downloaded));
+        }
+    }
+    file.flush().await?;
+    drop(file);
+
+    // Windows PE 실행 파일 매직 바이트("MZ") 최소 무결성 점검 (HTML 오류 페이지 실행 방지)
+    let mut f = std::fs::File::open(&part_path)?;
+    let mut magic = [0u8; 2];
+    if f.read_exact(&mut magic).is_err() || &magic != b"MZ" {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        bail!("다운로드한 설치 파일이 유효한 Windows 실행 파일(PE/MZ)이 아닙니다.");
+    }
+
+    tokio::fs::rename(&part_path, dest_exe_path).await?;
+    on_progress(downloaded, total_bytes.max(downloaded));
+    Ok(dest_exe_path.to_path_buf())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -837,5 +989,36 @@ mod tests {
             recommended_engine_pack_ids(&vulkan, ComputeDevicePolicy::Auto),
             vec!["llama_vulkan", "crispasr_vulkan"]
         );
+    }
+
+    #[test]
+    fn parses_github_release_and_picks_nsis_setup_exe() {
+        let json = serde_json::json!({
+            "tag_name": "v0.4.1",
+            "body": "자동 업데이트 연동 개선",
+            "published_at": "2026-12-13T01:00:00Z",
+            "html_url": "https://github.com/elleena3/Vof/releases/tag/v0.4.1",
+            "assets": [
+                {
+                    "name": "checksums.txt",
+                    "browser_download_url": "https://example.com/checksums.txt"
+                },
+                {
+                    "name": "VoxForge_0.4.1_x64-setup.exe",
+                    "browser_download_url": "https://github.com/elleena3/Vof/releases/download/v0.4.1/VoxForge_0.4.1_x64-setup.exe"
+                }
+            ]
+        });
+        let rel = parse_github_release_json(&json).unwrap();
+        assert_eq!(rel.version, "0.4.1");
+        assert_eq!(
+            rel.installer_asset_name.as_deref(),
+            Some("VoxForge_0.4.1_x64-setup.exe")
+        );
+        assert!(rel
+            .installer_download_url
+            .as_deref()
+            .unwrap()
+            .ends_with("VoxForge_0.4.1_x64-setup.exe"));
     }
 }

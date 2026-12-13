@@ -45,6 +45,7 @@ interface AppStore {
   batteryPct: number | null;
   onAcPower: boolean;
   updateInfo: AppUpdateInfo | null;
+  updateDownloadProgress: { downloadedBytes: number; totalBytes: number } | null;
   projects: ProjectSummary[];
   activeProject: ProjectDetailsDto | null;
   activeChapterIdx: number;
@@ -69,6 +70,7 @@ interface AppStore {
   setProfile: (p: SystemProfile) => void;
   setHeartbeat: (ram: number, bat: number | null, ac: boolean) => void;
   setUpdateInfo: (info: AppUpdateInfo | null) => void;
+  setUpdateDownloadProgress: (p: { downloadedBytes: number; totalBytes: number } | null) => void;
   setProjects: (list: ProjectSummary[]) => void;
   setActiveProject: (d: ProjectDetailsDto | null) => void;
   setActiveChapterIdx: (idx: number) => void;
@@ -98,6 +100,7 @@ export const useAppStore = create<AppStore>((set) => ({
   batteryPct: null,
   onAcPower: true,
   updateInfo: null,
+  updateDownloadProgress: null,
   projects: [],
   activeProject: null,
   activeChapterIdx: 1,
@@ -136,6 +139,7 @@ export const useAppStore = create<AppStore>((set) => ({
   setHeartbeat: (liveAvailableRamGb, batteryPct, onAcPower) =>
     set({ liveAvailableRamGb, batteryPct, onAcPower }),
   setUpdateInfo: (updateInfo) => set({ updateInfo }),
+  setUpdateDownloadProgress: (updateDownloadProgress) => set({ updateDownloadProgress }),
   setProjects: (projects) => set({ projects }),
   setActiveProject: (activeProject) => set({ activeProject }),
   setActiveChapterIdx: (activeChapterIdx) => set({ activeChapterIdx }),

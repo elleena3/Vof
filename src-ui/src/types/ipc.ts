@@ -62,6 +62,8 @@ export interface AppUpdateInfo {
   latest_version: string | null;
   release_notes: string | null;
   published_at: string | null;
+  download_url?: string | null;
+  html_url?: string | null;
   pending_after_job: boolean;
 }
 

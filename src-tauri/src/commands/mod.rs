@@ -482,8 +482,10 @@ pub async fn cleanup_orphan_and_temp_files(
 }
 
 // =========================================================================
-// 2. 업데이트 & 모델 허브 (실 HTTP Range 이어받기 + GPU 가속팩 설치)
+// 2. 업데이트 & 모델 허브 (GitHub Releases 라이브 업데이터 + HTTP Range 이어받기 + GPU 가속팩)
 // =========================================================================
+
+const GITHUB_RELEASE_REPO: &str = "elleena3/Vof";
 
 #[tauri::command]
 pub async fn check_app_update_manual(
@@ -495,43 +497,87 @@ pub async fn check_app_update_manual(
         .pending_update_after_job
         .load(std::sync::atomic::Ordering::SeqCst);
 
-    let updater_res = app.updater_builder().build();
-    let Ok(updater) = updater_res else {
-        return Ok(AppUpdateInfo {
-            status: "LocalBuildUnconfigured".into(),
-            current_version,
-            latest_version: None,
-            release_notes: Some(
-                "GitHub Releases 정식 서명 키가 연결된 릴리스 빌드에서 자동 업데이트가 활성화됩니다."
-                    .into(),
-            ),
-            published_at: None,
-            pending_after_job: pending,
-        });
-    };
+    // 1순위: Tauri 정식 서명 업데이터(pubkey + endpoints 설정 시)
+    if let Ok(updater) = app.updater_builder().build() {
+        match updater.check().await {
+            Ok(Some(upd)) => {
+                return Ok(AppUpdateInfo {
+                    status: "UpdateAvailable".into(),
+                    current_version,
+                    latest_version: Some(upd.version.clone()),
+                    release_notes: upd.body.clone(),
+                    published_at: upd.date.map(|d| d.to_string()),
+                    download_url: None,
+                    html_url: Some(format!(
+                        "https://github.com/{}/releases/tag/v{}",
+                        GITHUB_RELEASE_REPO,
+                        upd.version.trim_start_matches(['v', 'V'])
+                    )),
+                    pending_after_job: pending,
+                });
+            }
+            Ok(None) => {
+                return Ok(AppUpdateInfo {
+                    status: "UpToDate".into(),
+                    current_version: current_version.clone(),
+                    latest_version: Some(current_version.clone()),
+                    release_notes: Some(format!("현재 최신 버전(v{})을 사용 중입니다.", current_version)),
+                    published_at: None,
+                    download_url: None,
+                    html_url: Some(format!("https://github.com/{}/releases", GITHUB_RELEASE_REPO)),
+                    pending_after_job: pending,
+                });
+            }
+            Err(_) => {
+                // pubkey/endpoints 미설정 시 아래 GitHub Releases 라이브 API로 자연스럽게 전환
+            }
+        }
+    }
 
-    match updater.check().await {
-        Ok(Some(upd)) => Ok(AppUpdateInfo {
-            status: "UpdateAvailable".into(),
-            current_version,
-            latest_version: Some(upd.version.clone()),
-            release_notes: upd.body.clone(),
-            published_at: upd.date.map(|d| d.to_string()),
-            pending_after_job: pending,
-        }),
-        Ok(None) => Ok(AppUpdateInfo {
-            status: "UpToDate".into(),
-            current_version,
-            latest_version: None,
-            release_notes: None,
-            published_at: None,
-            pending_after_job: pending,
-        }),
+    // 2순위: GitHub Releases 공식 최신 릴리스 라이브 조회 (별도 서명 키 없이도 즉시 동작)
+    match ab_downloader::fetch_github_latest_release(GITHUB_RELEASE_REPO).await {
+        Ok(rel) => {
+            if ab_core::types::is_version_newer(&current_version, &rel.version) {
+                let notes = rel.release_notes.unwrap_or_else(|| {
+                    format!(
+                        "새 버전 v{} 업데이트가 출시되었습니다. [지금 업데이트]를 누르면 설치 파일을 자동으로 내려받아 실행합니다.",
+                        rel.version
+                    )
+                });
+                Ok(AppUpdateInfo {
+                    status: "UpdateAvailable".into(),
+                    current_version,
+                    latest_version: Some(rel.version),
+                    release_notes: Some(notes),
+                    published_at: rel.published_at,
+                    download_url: rel.installer_download_url,
+                    html_url: rel.html_url,
+                    pending_after_job: pending,
+                })
+            } else {
+                Ok(AppUpdateInfo {
+                    status: "UpToDate".into(),
+                    current_version: current_version.clone(),
+                    latest_version: Some(rel.version),
+                    release_notes: Some(format!(
+                        "현재 최신 버전(v{})을 사용 중입니다.",
+                        current_version
+                    )),
+                    published_at: rel.published_at,
+                    download_url: rel.installer_download_url,
+                    html_url: rel.html_url,
+                    pending_after_job: pending,
+                })
+            }
+        }
         Err(e) => {
-            let msg = e.to_string();
-            let status = if msg.to_lowercase().contains("endpoints") || msg.contains("pubkey") {
-                "LocalBuildUnconfigured"
-            } else if msg.to_lowercase().contains("connect") || msg.to_lowercase().contains("dns") {
+            let msg = format!("{:#}", e);
+            let lower = msg.to_lowercase();
+            let status = if lower.contains("connect")
+                || lower.contains("dns")
+                || lower.contains("timed out")
+                || lower.contains("network")
+            {
                 "Offline"
             } else {
                 "Error"
@@ -540,8 +586,14 @@ pub async fn check_app_update_manual(
                 status: status.into(),
                 current_version,
                 latest_version: None,
-                release_notes: Some(msg),
+                release_notes: Some(if status == "Offline" {
+                    "GitHub 업데이트 서버에 연결할 수 없습니다. 인터넷 연결을 확인해 주세요.".into()
+                } else {
+                    format!("업데이트 확인 중 오류가 발생했습니다: {}", msg)
+                }),
                 published_at: None,
+                download_url: None,
+                html_url: Some(format!("https://github.com/{}/releases", GITHUB_RELEASE_REPO)),
                 pending_after_job: pending,
             })
         }
@@ -564,29 +616,78 @@ pub async fn install_app_update(
         return Err("제작 또는 다운로드 진행 중에는 강제 재시작할 수 없습니다.".into());
     }
 
-    let updater = app
-        .updater_builder()
-        .build()
-        .map_err(|e| format!("업데이터 미설정: {}", e))?;
-    if let Some(upd) = updater.check().await.map_err(|e| e.to_string())? {
-        let app_clone = app.clone();
-        upd.download_and_install(
-            move |chunk, total| {
-                let _ = app_clone.emit(
-                    "voxforge-event",
-                    AppEvent::UpdateDownloadProgress {
-                        downloaded_bytes: chunk as u64,
-                        total_bytes: total.unwrap_or(0),
-                    },
-                );
-            },
-            || {},
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-        app.restart();
+    // 1순위: Tauri 서명 업데이터가 설정된 경우 무인 재시작 업데이트
+    if let Ok(updater) = app.updater_builder().build() {
+        if let Ok(Some(upd)) = updater.check().await {
+            let app_clone = app.clone();
+            upd.download_and_install(
+                move |chunk, total| {
+                    let _ = app_clone.emit(
+                        "voxforge-event",
+                        AppEvent::UpdateDownloadProgress {
+                            downloaded_bytes: chunk as u64,
+                            total_bytes: total.unwrap_or(0),
+                        },
+                    );
+                },
+                || {},
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            app.restart();
+        }
     }
-    Ok("이미 최신 버전입니다.".into())
+
+    // 2순위: GitHub Releases 공식 Windows NSIS 설치 파일 자동 다운로드 및 실행
+    let current_version = app.package_info().version.to_string();
+    let rel = ab_downloader::fetch_github_latest_release(GITHUB_RELEASE_REPO)
+        .await
+        .map_err(err_str)?;
+    if !ab_core::types::is_version_newer(&current_version, &rel.version) {
+        return Ok(format!("이미 최신 버전(v{})입니다.", current_version));
+    }
+
+    let dl_url = rel
+        .installer_download_url
+        .ok_or_else(|| "최신 릴리스에서 Windows 설치 파일(.exe)을 찾을 수 없습니다.".to_string())?;
+    let asset_name = rel
+        .installer_asset_name
+        .unwrap_or_else(|| format!("VoxForge_{}_x64-setup.exe", rel.version));
+    let dest_exe = state
+        .current_data_root()
+        .join("updates")
+        .join(&asset_name);
+
+    let app_clone = app.clone();
+    let downloaded_path = ab_downloader::download_windows_installer_exe(
+        &dl_url,
+        &dest_exe,
+        move |done, total| {
+            let _ = app_clone.emit(
+                "voxforge-event",
+                AppEvent::UpdateDownloadProgress {
+                    downloaded_bytes: done,
+                    total_bytes: total,
+                },
+            );
+        },
+    )
+    .await
+    .map_err(err_str)?;
+
+    #[cfg(windows)]
+    {
+        std::process::Command::new(&downloaded_path)
+            .spawn()
+            .map_err(|e| format!("설치 파일 실행 실패: {}", e))?;
+        app.exit(0);
+    }
+
+    Ok(format!(
+        "v{} 설치 파일 다운로드 완료 ({})",
+        rel.version,
+        downloaded_path.display()
+    ))
 }
 
 #[tauri::command]

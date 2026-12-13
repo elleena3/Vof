@@ -119,4 +119,13 @@ mod tests {
         assert!(manifest.models.iter().any(|m| m.model_id == "qwen3_asr_06b"));
         assert!(manifest.models.iter().any(|m| m.model_id == "qwen3_asr_17b"));
     }
+
+    #[test]
+    fn semver_update_comparison_works() {
+        assert!(types::is_version_newer("0.3.1", "v0.4.0"));
+        assert!(types::is_version_newer("0.4.0", "0.4.1"));
+        assert!(types::is_version_newer("0.4.9", "0.5.0"));
+        assert!(!types::is_version_newer("0.4.1", "v0.4.1"));
+        assert!(!types::is_version_newer("0.4.1", "v0.4.0"));
+    }
 }

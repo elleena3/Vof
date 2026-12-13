@@ -15,6 +15,7 @@ import {
 import { useAppStore } from "./stores/appStore";
 import { ipc, isTauriEnv, subscribeAppEvents } from "./lib/tauri";
 import type {
+  AppUpdateInfo,
   EngineAutoInstallReport,
   ModelCatalogItem,
   ProjectSummary,
@@ -31,6 +32,8 @@ export function App() {
     setModels,
     setAutoInstallEngines,
     setEngineAutoStatus,
+    setUpdateInfo,
+    setUpdateDownloadProgress,
     setHeartbeat,
     setBuildProgress,
     setDownloadProgress,
@@ -61,6 +64,11 @@ export function App() {
       unlisten = await subscribeAppEvents((ev) => {
         if (ev.kind === "SystemHeartbeat") {
           setHeartbeat(ev.available_ram_gb, ev.battery_pct, ev.on_ac);
+        } else if (ev.kind === "UpdateDownloadProgress") {
+          setUpdateDownloadProgress({
+            downloadedBytes: ev.downloaded_bytes,
+            totalBytes: ev.total_bytes,
+          });
         } else if (ev.kind === "ModelDownloadProgress") {
           if (ev.stage === "completed") {
             setDownloadProgress(ev.model_id, null);
@@ -118,6 +126,19 @@ export function App() {
         }
       });
 
+      // 백그라운드 GitHub Releases 최신 버전 확인 (새 버전 있을 때만 알림)
+      ipc<AppUpdateInfo>("check_app_update_manual")
+        .then((info) => {
+          setUpdateInfo(info);
+          if (info.status === "UpdateAvailable" && info.latest_version) {
+            showToast(
+              "info",
+              `새 버전 VoxForge v${info.latest_version} 업데이트가 출시되었습니다! [설정]에서 1클릭 업데이트할 수 있습니다.`
+            );
+          }
+        })
+        .catch(() => {});
+
       // 내 PC 사양에 맞는 필수 엔진(GPU 가속팩 / 구형 CPU 호환팩) 백그라운드 자동 설치
       ipc<EngineAutoInstallReport>("ensure_recommended_engine_packs")
         .then((report) => {
@@ -151,6 +172,8 @@ export function App() {
     setModels,
     setProfile,
     setProjects,
+    setUpdateDownloadProgress,
+    setUpdateInfo,
     showToast,
   ]);
 
