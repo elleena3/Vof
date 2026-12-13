@@ -56,6 +56,7 @@ interface AppStore {
   buildProgress: { completed: number; total: number; currentId: string; etaSec: number } | null;
   nowPlaying: { url: string; label: string; chunkId?: string } | null;
   karaokeOpen: boolean;
+  pendingPdfComparePath: string | null;
   toast: { kind: "info" | "warn" | "error" | "pass"; message: string } | null;
 
   setTab: (tab: NavTab) => void;
@@ -81,6 +82,7 @@ interface AppStore {
   setBuildProgress: (p: AppStore["buildProgress"]) => void;
   setNowPlaying: (p: AppStore["nowPlaying"]) => void;
   setKaraokeOpen: (open: boolean) => void;
+  setPendingPdfComparePath: (path: string | null) => void;
   showToast: (kind: "info" | "warn" | "error" | "pass", message: string) => void;
   clearToast: () => void;
 }
@@ -111,6 +113,7 @@ export const useAppStore = create<AppStore>((set) => ({
   buildProgress: null,
   nowPlaying: null,
   karaokeOpen: false,
+  pendingPdfComparePath: null,
   toast: null,
 
   setTab: (tab) => set({ tab }),
@@ -159,6 +162,7 @@ export const useAppStore = create<AppStore>((set) => ({
   setBuildProgress: (buildProgress) => set({ buildProgress }),
   setNowPlaying: (nowPlaying) => set({ nowPlaying }),
   setKaraokeOpen: (karaokeOpen) => set({ karaokeOpen }),
+  setPendingPdfComparePath: (pendingPdfComparePath) => set({ pendingPdfComparePath }),
   showToast: (kind, message) => set({ toast: { kind, message } }),
   clearToast: () => set({ toast: null }),
 }));

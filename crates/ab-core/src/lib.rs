@@ -118,6 +118,27 @@ mod tests {
         assert!(vd.supports_voice_design);
         assert!(manifest.models.iter().any(|m| m.model_id == "qwen3_asr_06b"));
         assert!(manifest.models.iter().any(|m| m.model_id == "qwen3_asr_17b"));
+        for pdf_id in [
+            "unpdf_fast_builtin",
+            "surya_ocr_25_q8",
+            "mineru25_pro_12b",
+            "chandra_ocr_2_q4",
+            "granite_docling_258m",
+        ] {
+            let m = manifest
+                .models
+                .iter()
+                .find(|m| m.model_id == pdf_id)
+                .unwrap_or_else(|| panic!("PDF Vision OCR model {} missing", pdf_id));
+            assert_eq!(m.role, types::ModelRole::PdfVisionOcr);
+            if !m.is_builtin {
+                assert!(
+                    m.files.iter().any(|f| f.role_tag == "mmproj"),
+                    "{} must include mmproj vision projector file",
+                    pdf_id
+                );
+            }
+        }
     }
 
     #[test]

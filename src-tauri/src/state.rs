@@ -284,6 +284,7 @@ impl AppState {
             ModelRole::TtsAnchor => "default_tts_id",
             ModelRole::AsrVerifier => "default_asr_id",
             ModelRole::SpeakerGuard => "default_speaker_guard_id",
+            ModelRole::PdfVisionOcr => "default_pdf_ocr_id",
         };
         let saved_id = {
             let conn = self.global_db.conn.lock().await;
@@ -304,5 +305,32 @@ impl AppState {
         models
             .into_iter()
             .find(|m| m.role == role && !m.is_builtin && self.is_model_files_installed(m))
+    }
+
+    /// 스캔 PDF 자동 전환 등에 사용할 설치된 비-내장 로컬 PDF Vision OCR(VLM) 모델 탐색
+    pub async fn resolve_installed_pdf_vlm(&self) -> Option<ModelSpec> {
+        let models = self.manifest.read().unwrap().models.clone();
+        let saved_id = {
+            let conn = self.global_db.conn.lock().await;
+            get_setting(&conn, "default_pdf_ocr_id")
+                .ok()
+                .flatten()
+                .and_then(|j| serde_json::from_str::<String>(&j).ok())
+        };
+        if let Some(id) = saved_id {
+            if let Some(spec) = models.iter().find(|m| {
+                m.model_id == id
+                    && m.role == ModelRole::PdfVisionOcr
+                    && !m.is_builtin
+                    && self.is_model_files_installed(m)
+            }) {
+                return Some(spec.clone());
+            }
+        }
+        models.into_iter().find(|m| {
+            m.role == ModelRole::PdfVisionOcr
+                && !m.is_builtin
+                && self.is_model_files_installed(m)
+        })
     }
 }

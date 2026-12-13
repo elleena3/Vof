@@ -13,7 +13,13 @@ export type ChunkStatus =
   | "Warning"
   | "RetryScheduled"
   | "NeedsManualFix";
-export type ModelRole = "LlmAnalysis" | "TtsAnchor" | "TtsMain" | "AsrVerifier" | "SpeakerGuard";
+export type ModelRole =
+  | "LlmAnalysis"
+  | "TtsAnchor"
+  | "TtsMain"
+  | "AsrVerifier"
+  | "SpeakerGuard"
+  | "PdfVisionOcr";
 export type CompatibilityLevel = "Optimal" | "Caution" | "Incompatible";
 export type ExportMode = "M4bAudiobook" | "Mp3Universal" | "WavPlusSrt" | "OfflineHtmlPackage";
 
@@ -149,6 +155,57 @@ export interface ProjectMarkdownDto {
   markdown_preview: string;
   total_chars: number;
   file_path: string;
+  source_pdf_path?: string | null;
+}
+
+export interface PdfInspectInfo {
+  file_name: string;
+  page_count: number;
+  total_text_chars: number;
+  avg_chars_per_page: number;
+  is_scanned: boolean;
+  embedded_image_count: number;
+  detected_table_count: number;
+  recommended_mode: "fast_text" | "hybrid_vision" | "vision_required" | string;
+  recommended_model_id: string;
+  summary_ko: string;
+}
+
+export interface PdfMarkdownMetrics {
+  total_chars: number;
+  math_formula_count: number;
+  table_row_count: number;
+  image_desc_count: number;
+  heading_count: number;
+}
+
+export interface ExternalVisionConfig {
+  base_url?: string | null;
+  api_key?: string | null;
+  model_name?: string | null;
+}
+
+export interface PdfCompareEntry {
+  engine_id: string;
+  display_name: string;
+  status: "ok" | "not_installed" | "error" | string;
+  active_device: string;
+  elapsed_ms: number;
+  pages_processed: number;
+  metrics: PdfMarkdownMetrics;
+  markdown: string;
+  error_message: string | null;
+}
+
+export interface PdfReconvertSummary {
+  engine_id: string;
+  display_name: string;
+  active_device: string;
+  pages_processed: number;
+  chapters_count: number;
+  total_chunks: number;
+  elapsed_ms: number;
+  metrics: PdfMarkdownMetrics;
 }
 
 export interface EngineAutoInstallReport {
@@ -273,6 +330,7 @@ export type AppEvent =
   | { kind: "UpdateDownloadProgress"; downloaded_bytes: number; total_bytes: number }
   | { kind: "ModelDownloadProgress"; model_id: string; downloaded_bytes: number; total_bytes: number; speed_mbps: number; stage: string }
   | { kind: "LlmPrefillHeartbeat"; chapter_idx: number; elapsed_sec: number; phase: string }
+  | { kind: "PdfVisionProgress"; model_id: string; current_page: number; total_pages: number; phase: string }
   | { kind: "StageSwitched"; stage: string; model_id: string }
   | { kind: "ComputeFallbackToCpu"; stage: string; reason: string }
   | { kind: "ChunkProgress"; completed: number; total: number; current_chunk_id: string; eta_sec: number }

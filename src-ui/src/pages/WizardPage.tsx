@@ -16,6 +16,7 @@ import {
   Languages,
   FileText,
   ShieldCheck,
+  FlaskConical,
 } from "lucide-react";
 import { useAppStore } from "../stores/appStore";
 import { ipc, toAssetUrl } from "../lib/tauri";
@@ -24,6 +25,7 @@ import type {
   EmotionTag,
   ExportMode,
   LlmAnalysisSummary,
+  PdfReconvertSummary,
   ProjectDetailsDto,
   ProjectMarkdownDto,
   StudioChunkDto,
@@ -72,6 +74,7 @@ export function WizardPage() {
     onAcPower,
     showToast,
     setTab,
+    setPendingPdfComparePath,
   } = useAppStore();
 
   const [onlyFlagged, setOnlyFlagged] = useState(false);
@@ -92,6 +95,10 @@ export function WizardPage() {
   const [showMdPreview, setShowMdPreview] = useState(false);
   const [targetLang, setTargetLang] = useState<string>("original");
   const [verbatimUncensored, setVerbatimUncensored] = useState<boolean>(false);
+  const [pdfEngineId, setPdfEngineId] = useState<string>("surya_ocr_25_q8");
+  const [pdfDpi, setPdfDpi] = useState<number>(150);
+  const [pdfIncludeImg, setPdfIncludeImg] = useState<boolean>(true);
+  const [pdfReconverting, setPdfReconverting] = useState<boolean>(false);
 
   const listParentRef = useRef<HTMLDivElement | null>(null);
   const rowVirtualizer = useVirtualizer({
@@ -113,6 +120,18 @@ export function WizardPage() {
       })
       .catch(() => {});
   }, [activePid]);
+
+  useEffect(() => {
+    const installedVlm = models.find(
+      (m) =>
+        m.role === "PdfVisionOcr" &&
+        m.download_size_gb > 0 &&
+        m.install_state.kind === "Installed"
+    );
+    if (installedVlm) {
+      setPdfEngineId(installedVlm.model_id);
+    }
+  }, [models]);
 
   if (!activeProject) {
     return (
@@ -166,6 +185,41 @@ export function WizardPage() {
   const reloadDetails = async () => {
     const details = await ipc<ProjectDetailsDto>("get_project_details", { projectId });
     setActiveProject(details);
+  };
+
+  const pdfVisionModels = models.filter((m) => m.role === "PdfVisionOcr");
+
+  const handleReconvertPdf = async () => {
+    setPdfReconverting(true);
+    try {
+      const res = await ipc<PdfReconvertSummary>("reconvert_project_pdf_with_vision", {
+        projectId,
+        engineId: pdfEngineId,
+        dpi: pdfDpi,
+        includeImageDescriptions: pdfIncludeImg,
+        externalCfg: null,
+      });
+      const updatedMd = await ipc<ProjectMarkdownDto>("get_project_source_markdown", {
+        projectId,
+      });
+      setSourceMd(updatedMd);
+      await reloadDetails();
+      setActiveChapterIdx(1);
+      await reloadChunks(1, onlyFlagged);
+      showToast(
+        "pass",
+        `PDF 정밀 재변환 완료 (${res.display_name} · ${res.active_device.toUpperCase()} · ${(
+          res.elapsed_ms / 1000
+        ).toFixed(1)}초 · 수식 ${res.metrics.math_formula_count}개, 표 ${
+          res.metrics.table_row_count
+        }행, 그림 설명 ${res.metrics.image_desc_count}개)`
+      );
+    } catch (e) {
+      showToast("error", String(e));
+    } finally {
+      setPdfReconverting(false);
+      setActiveStageNotice(null);
+    }
   };
 
   const handleRunLlmAnalysis = async () => {
@@ -445,6 +499,84 @@ export function WizardPage() {
                 </button>
               </div>
             </div>
+
+            {/* PDF 프로젝트 전용: 정밀 비전 OCR 재변환 패널 */}
+            {sourceMd?.source_format === "pdf" && sourceMd.source_pdf_path && (
+              <div className="p-4 rounded-xl bg-[var(--color-bg-surface)] border border-[var(--color-accent-500)]/40 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-sm font-bold flex items-center gap-1.5">
+                      <Sparkles className="w-4 h-4 text-[var(--color-accent-500)]" />
+                      PDF 정밀 재변환 (수식 · 표 · 그림 설명 · 다단 레이아웃 보강)
+                    </div>
+                    <p className="text-xs text-[var(--color-text-secondary)] mt-0.5">
+                      복잡한 수식(LaTeX), 다단 논문, 표, 도표 설명이 필요한 PDF라면 전문 비전 AI 모델(Surya 2.5 · MinerU 2.5 Pro · Chandra 2 · Docling)로 전체 페이지를 재변환해 Markdown 품질을 높일 수 있습니다.
+                    </p>
+                  </div>
+                  <button
+                    onClick={() => {
+                      setPendingPdfComparePath(sourceMd.source_pdf_path ?? null);
+                      setTab("bench");
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-[var(--color-accent-soft)] text-[var(--color-accent-500)] border border-[var(--color-accent-500)]/40 text-xs font-bold flex items-center gap-1 shrink-0"
+                  >
+                    <FlaskConical className="w-3.5 h-3.5" /> 비교실에서 1~2페이지 먼저 테스트 →
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                  <select
+                    value={pdfEngineId}
+                    onChange={(e) => setPdfEngineId(e.target.value)}
+                    className="px-2.5 py-2 rounded-lg bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)] text-xs font-semibold md:col-span-2"
+                  >
+                    {pdfVisionModels.map((m) => {
+                      const installed = m.install_state.kind === "Installed";
+                      return (
+                        <option key={m.model_id} value={m.model_id} className="bg-[#1A1C21]">
+                          {installed ? "✓ " : "(미설치) "}
+                          {m.display_name}
+                        </option>
+                      );
+                    })}
+                  </select>
+
+                  <select
+                    value={pdfDpi}
+                    onChange={(e) => setPdfDpi(Number(e.target.value))}
+                    className="px-2.5 py-2 rounded-lg bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)] text-xs"
+                  >
+                    <option value={120} className="bg-[#1A1C21]">120 DPI (빠름)</option>
+                    <option value={150} className="bg-[#1A1C21]">150 DPI (표준)</option>
+                    <option value={192} className="bg-[#1A1C21]">192 DPI (정밀 수식)</option>
+                  </select>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="flex items-center gap-2 text-xs cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={pdfIncludeImg}
+                      onChange={(e) => setPdfIncludeImg(e.target.checked)}
+                    />
+                    <span>그림·도표 설명(&gt; [그림 설명])을 오디오북 본문에 포함</span>
+                  </label>
+                  <button
+                    disabled={pdfReconverting}
+                    onClick={handleReconvertPdf}
+                    className="px-3.5 py-2 rounded-xl bg-[var(--color-accent-500)] text-[#121316] font-bold text-xs disabled:opacity-50"
+                  >
+                    {pdfReconverting ? "정밀 재변환 진행 중..." : "🔬 선택한 모델로 전체 PDF 정밀 재변환"}
+                  </button>
+                </div>
+
+                {pdfReconverting && activeStageNotice && (
+                  <div className="text-xs font-semibold text-[var(--color-accent-500)] bg-[var(--color-accent-soft)] px-3 py-2 rounded-lg">
+                    ⏳ {activeStageNotice}
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* 정규화 Markdown 미리보기 */}
             {sourceMd && (

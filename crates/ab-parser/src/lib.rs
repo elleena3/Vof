@@ -1,5 +1,6 @@
 pub mod llm_client;
 pub mod markdown_pipeline;
+pub mod pdf_vision;
 
 use ab_core::db::content_hash_str;
 use ab_core::types::{ChunkStatus, EmotionTag, MathVerbosity};

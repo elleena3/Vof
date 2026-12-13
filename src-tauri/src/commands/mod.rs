@@ -33,6 +33,13 @@ use ab_parser::llm_client::{
     analyze_chapter_with_llm, analyze_chapter_with_llm_opts, is_translation_requested,
     LlamaServerHandle, LlamaServerLaunchConfig, LlmAnalysisOptions,
 };
+use ab_parser::markdown_pipeline::clean_pdf_markdown;
+use ab_parser::pdf_vision::{
+    build_parsed_book_from_markdown, compute_markdown_metrics, convert_single_page_with_vision,
+    extract_fast_text_pages_markdown, inspect_pdf_file, parse_page_range_spec,
+    render_pdf_pages_subset, ExternalVisionConfig, PdfInspectInfo, PdfMarkdownMetrics,
+    PdfVisionProtocol, RenderedPdfPage,
+};
 use ab_parser::{
     analyze_chapter_rule_based, normalize_pasted_text_to_book, parse_book_files, ImportOptions,
     ParsedBook,
@@ -154,6 +161,43 @@ pub struct ProjectMarkdownDto {
     pub markdown_preview: String,
     pub total_chars: usize,
     pub file_path: String,
+    pub source_pdf_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PdfCompareRequest {
+    pub pdf_path: String,
+    pub page_range: String,
+    pub dpi: Option<f32>,
+    pub include_image_descriptions: Option<bool>,
+    pub engine_ids: Vec<String>,
+    pub gemini_config: Option<ExternalVisionConfig>,
+    pub external_openai_config: Option<ExternalVisionConfig>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PdfCompareEntry {
+    pub engine_id: String,
+    pub display_name: String,
+    pub status: String,
+    pub active_device: String,
+    pub elapsed_ms: u64,
+    pub pages_processed: usize,
+    pub metrics: PdfMarkdownMetrics,
+    pub markdown: String,
+    pub error_message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PdfReconvertSummary {
+    pub engine_id: String,
+    pub display_name: String,
+    pub active_device: String,
+    pub pages_processed: usize,
+    pub chapters_count: usize,
+    pub total_chunks: usize,
+    pub elapsed_ms: u64,
+    pub metrics: PdfMarkdownMetrics,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -699,7 +743,7 @@ pub async fn get_model_catalog(
     let dl_states = state.download_states.read().unwrap().clone();
     let root = state.current_data_root();
 
-    let (default_llm, default_tts, default_asr, default_spk) = {
+    let (default_llm, default_tts, default_asr, default_spk, default_pdf_ocr) = {
         let conn = state.global_db.conn.lock().await;
         let get = |k: &str| {
             get_setting(&conn, k)
@@ -714,6 +758,7 @@ pub async fn get_model_catalog(
                 .or_else(|| profile.recommended_models.asr_id.clone())
                 .unwrap_or_default(),
             get("default_speaker_guard_id").unwrap_or_else(|| "wespeaker_resnet34".into()),
+            get("default_pdf_ocr_id").unwrap_or_else(|| "unpdf_fast_builtin".into()),
         )
     };
 
@@ -726,6 +771,7 @@ pub async fn get_model_catalog(
             ModelRole::TtsMain | ModelRole::TtsAnchor => m.model_id == default_tts,
             ModelRole::AsrVerifier => m.model_id == default_asr,
             ModelRole::SpeakerGuard => m.model_id == default_spk,
+            ModelRole::PdfVisionOcr => m.model_id == default_pdf_ocr,
         };
         let install_state = if let Some(live) = dl_states.get(&m.model_id) {
             live.clone()
@@ -842,6 +888,7 @@ pub async fn download_model(
                 ModelRole::TtsMain | ModelRole::TtsAnchor => "default_tts_id",
                 ModelRole::AsrVerifier => "default_asr_id",
                 ModelRole::SpeakerGuard => "default_speaker_guard_id",
+                ModelRole::PdfVisionOcr => "default_pdf_ocr_id",
             };
             if let Ok(val) = serde_json::to_string(&spec.model_id) {
                 let _ = set_setting(&conn, key, &val);
@@ -1107,6 +1154,7 @@ pub async fn set_default_model(
         ModelRole::TtsMain | ModelRole::TtsAnchor => "default_tts_id",
         ModelRole::AsrVerifier => "default_asr_id",
         ModelRole::SpeakerGuard => "default_speaker_guard_id",
+        ModelRole::PdfVisionOcr => "default_pdf_ocr_id",
     };
     let conn = state.global_db.conn.lock().await;
     let val = serde_json::to_string(&model_id).map_err(|e| e.to_string())?;
@@ -1304,16 +1352,101 @@ async fn persist_parsed_book(
     Ok(summary)
 }
 
+async fn save_project_source_pdf_path(state: &AppState, project_id: &str, pdf_path: &str) {
+    let workspace_dir = state.current_data_root().join("workspaces").join(project_id);
+    if let Ok(pdb) = DbHandle::open_project(&workspace_dir.join("project.sqlite")) {
+        let conn = pdb.conn.lock().await;
+        if let Ok(val) = serde_json::to_string(pdf_path) {
+            let _ = set_project_meta(&conn, "source_pdf_path", &val);
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn create_project_from_files(
+    app: AppHandle,
     state: State<'_, AppState>,
     paths: Vec<String>,
     options: Option<ImportOptions>,
 ) -> Result<ProjectSummary, String> {
     let opts = options.unwrap_or_default();
-    let pbufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-    let book = parse_book_files(&pbufs, &opts).map_err(err_str)?;
-    persist_parsed_book(&state, book, &opts).await
+    let pbufs: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+    let single_pdf_path = if pbufs.len() == 1
+        && pbufs[0]
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|e| e.eq_ignore_ascii_case("pdf"))
+            .unwrap_or(false)
+    {
+        Some(pbufs[0].clone())
+    } else {
+        None
+    };
+
+    let book = match parse_book_files(&pbufs, &opts) {
+        Ok(b) => b,
+        Err(e) => {
+            let msg = err_str(e);
+            if msg.contains("ERR_SCANNED_PDF_UNSUPPORTED") {
+                if let Some(pdf_path) = &single_pdf_path {
+                    if let Some(vlm_spec) = state.resolve_installed_pdf_vlm().await {
+                        let info = inspect_pdf_file(pdf_path).map_err(err_str)?;
+                        let page_nums: Vec<u32> = (1..=info.page_count).collect();
+                        let run_res = run_pdf_vision_engine(
+                            &app,
+                            &state,
+                            &vlm_spec.model_id,
+                            pdf_path,
+                            &page_nums,
+                            None,
+                            150.0,
+                            true,
+                            None,
+                            None,
+                        )
+                        .await?;
+                        let title = pdf_path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("PDF 책")
+                            .to_string();
+                        build_parsed_book_from_markdown(
+                            &title,
+                            "pdf",
+                            &run_res.markdown,
+                            &opts,
+                            Some(format!(
+                                "스캔 PDF 감지 → 설치된 로컬 비전 AI({})로 {}페이지 자동 OCR 변환 완료",
+                                vlm_spec.display_name, run_res.pages_processed
+                            )),
+                        )
+                    } else {
+                        return Err(
+                            "스캔(이미지) PDF입니다. 텍스트 레이어가 없어 내장 고속 추출기로 읽을 수 없습니다.\n\
+                             👉 [모델 허브 → 4. PDF 정밀 변환 AI]에서 Surya OCR 2.5 또는 MinerU 2.5 Pro를 설치한 뒤 다시 열거나,\n\
+                             👉 [모델 비교실 → PDF → MD 비교실]에서 로컬 모델·Gemini Flash로 먼저 1~2페이지를 테스트해 보세요."
+                                .into(),
+                        );
+                    }
+                } else {
+                    return Err(msg);
+                }
+            } else {
+                return Err(msg);
+            }
+        }
+    };
+
+    let summary = persist_parsed_book(&state, book, &opts).await?;
+    if let Some(pdf_path) = single_pdf_path {
+        save_project_source_pdf_path(
+            &state,
+            &summary.project_id,
+            &pdf_path.to_string_lossy(),
+        )
+        .await;
+    }
+    Ok(summary)
 }
 
 #[tauri::command]
@@ -1337,7 +1470,7 @@ pub async fn get_project_source_markdown(
     let md_path = workspace_dir.join("source_normalized.md");
     let pdb = DbHandle::open_project(&workspace_dir.join("project.sqlite")).map_err(err_str)?;
 
-    let (source_format, target_lang, saved_verbatim) = {
+    let (source_format, target_lang, saved_verbatim, source_pdf_path) = {
         let conn = pdb.conn.lock().await;
         let fmt = get_project_meta(&conn, "source_format")
             .ok()
@@ -1353,7 +1486,11 @@ pub async fn get_project_source_markdown(
             .ok()
             .flatten()
             .and_then(|j| serde_json::from_str::<bool>(&j).ok());
-        (fmt, lang, verb)
+        let pdf_src = get_project_meta(&conn, "source_pdf_path")
+            .ok()
+            .flatten()
+            .and_then(|j| serde_json::from_str::<String>(&j).ok());
+        (fmt, lang, verb, pdf_src)
     };
 
     // Huihui-gemma-4 등 검열제거 모델이 기본 LLM이면 verbatim_uncensored 기본값 자동 ON
@@ -1395,6 +1532,7 @@ pub async fn get_project_source_markdown(
         markdown_preview: preview,
         total_chars,
         file_path: md_path.to_string_lossy().to_string(),
+        source_pdf_path,
     })
 }
 
@@ -1505,6 +1643,7 @@ pub async fn analyze_project_with_llm(
         gpu_binary: gpu_bin,
         cpu_binary: cpu_bin,
         model_path,
+        mmproj_path: None,
         ctx_size: spec.default_ctx.max(4096),
         threads: state.effective_threads(),
         try_gpu: state.should_try_gpu(),
@@ -3195,6 +3334,7 @@ pub async fn run_benchmark(
                                     gpu_binary: llama_gpu.clone(),
                                     cpu_binary: cpu_bin.clone(),
                                     model_path,
+                                    mmproj_path: None,
                                     ctx_size: spec.default_ctx.max(4096),
                                     threads,
                                     try_gpu,
@@ -3401,4 +3541,575 @@ pub async fn allow_data_directory_scope(app: AppHandle, path: String) -> Result<
     app.asset_protocol_scope()
         .allow_directory(&path, true)
         .map_err(|e| e.to_string())
+}
+
+// =========================================================================
+// 7. 하이브리드 PDF → Markdown 정밀 비전 OCR & 4대 계열 비교 테스트실 (v0.5.0)
+// =========================================================================
+
+struct PdfVisionRunResult {
+    display_name: String,
+    active_device: String,
+    elapsed_ms: u64,
+    pages_processed: usize,
+    markdown: String,
+}
+
+async fn run_pdf_vision_engine(
+    app: &AppHandle,
+    state: &AppState,
+    engine_id: &str,
+    pdf_path: &Path,
+    page_nums: &[u32],
+    pre_rendered: Option<&[RenderedPdfPage]>,
+    dpi: f32,
+    include_image_descriptions: bool,
+    gemini_cfg: Option<&ExternalVisionConfig>,
+    external_openai_cfg: Option<&ExternalVisionConfig>,
+) -> Result<PdfVisionRunResult, String> {
+    let t0 = std::time::Instant::now();
+    let total_pages = page_nums.len().max(1);
+
+    if engine_id == "unpdf_fast_builtin" {
+        let p = pdf_path.to_path_buf();
+        let nums = page_nums.to_vec();
+        let md = tokio::task::spawn_blocking(move || extract_fast_text_pages_markdown(&p, &nums))
+            .await
+            .map_err(|e| format!("PDF 텍스트 추출 스레드 오류: {}", e))?
+            .map_err(err_str)?;
+        return Ok(PdfVisionRunResult {
+            display_name: "내장 고속 unpdf (텍스트 PDF 전용 · 0GB)".into(),
+            active_device: "cpu (fast)".into(),
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+            pages_processed: page_nums.len(),
+            markdown: md,
+        });
+    }
+
+    // 클라우드 Gemini Flash / 외부 로컬 OpenAI 호환 Vision 서버 (Python MinerU/Marker/Docling/vLLM/Ollama)
+    if engine_id == "gemini_flash_api" || engine_id == "external_openai_vision" {
+        let (protocol, cfg, display_name, active_device) = if engine_id == "gemini_flash_api" {
+            let model_label = gemini_cfg
+                .and_then(|c| c.model_name.as_deref())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("gemini-2.5-flash");
+            (
+                PdfVisionProtocol::GeminiFlash,
+                gemini_cfg,
+                format!("Google Gemini API ({})", model_label),
+                "cloud".to_string(),
+            )
+        } else {
+            let model_label = external_openai_cfg
+                .and_then(|c| c.model_name.as_deref())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("OpenAI 호환 서버");
+            (
+                PdfVisionProtocol::ExternalOpenAi,
+                external_openai_cfg,
+                format!("외부 로컬 Vision 서버 ({})", model_label),
+                "external".to_string(),
+            )
+        };
+
+        let _ = app.emit(
+            "voxforge-event",
+            AppEvent::StageSwitched {
+                stage: "pdf_vision".into(),
+                model_id: engine_id.to_string(),
+            },
+        );
+
+        let mut page_mds = Vec::with_capacity(page_nums.len());
+        for (idx, &pnum) in page_nums.iter().enumerate() {
+            let _ = app.emit(
+                "voxforge-event",
+                AppEvent::PdfVisionProgress {
+                    model_id: engine_id.to_string(),
+                    current_page: idx + 1,
+                    total_pages,
+                    phase: format!("page_{}", pnum),
+                },
+            );
+            let owned_page;
+            let page_ref: &RenderedPdfPage = if let Some(pre) = pre_rendered.and_then(|s| s.get(idx))
+            {
+                pre
+            } else {
+                let p = pdf_path.to_path_buf();
+                let mut rendered =
+                    tokio::task::spawn_blocking(move || render_pdf_pages_subset(&p, &[pnum], dpi))
+                        .await
+                        .map_err(|e| format!("PDF 렌더링 스레드 오류: {}", e))?
+                        .map_err(err_str)?;
+                owned_page = rendered
+                    .pop()
+                    .ok_or_else(|| format!("{}페이지 렌더링 결과가 비어 있습니다.", pnum))?;
+                &owned_page
+            };
+
+            let md = convert_single_page_with_vision(
+                protocol,
+                None,
+                cfg,
+                page_ref,
+                include_image_descriptions,
+            )
+            .await
+            .map_err(err_str)?;
+            if !md.trim().is_empty() {
+                page_mds.push(md);
+            }
+        }
+
+        let _ = app.emit(
+            "voxforge-event",
+            AppEvent::PdfVisionProgress {
+                model_id: engine_id.to_string(),
+                current_page: total_pages,
+                total_pages,
+                phase: "completed".into(),
+            },
+        );
+
+        let joined = clean_pdf_markdown(&page_mds.join("\n\n"));
+        return Ok(PdfVisionRunResult {
+            display_name,
+            active_device,
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+            pages_processed: page_nums.len(),
+            markdown: joined,
+        });
+    }
+
+    // 로컬 GGUF 멀티모달 VLM (Surya 2.5 / MinerU 2.5 Pro / Chandra 2 / Granite-Docling 258M)
+    let spec = state
+        .find_model_spec(engine_id)
+        .ok_or_else(|| format!("매니페스트에서 PDF 비전 모델 '{}'을 찾을 수 없습니다.", engine_id))?;
+
+    if !state.is_model_files_installed(&spec) {
+        return Err(format!(
+            "ERR_MODEL_NOT_INSTALLED: '{}' 모델이 설치되어 있지 않습니다. [모델 허브 → 4. PDF 정밀 변환 AI]에서 먼저 다운로드해 주세요.",
+            spec.display_name
+        ));
+    }
+
+    let model_path = state
+        .resolve_primary_model_file(&spec)
+        .ok_or_else(|| format!("ERR_MODEL_NOT_INSTALLED: '{}' GGUF 파일을 찾을 수 없습니다.", spec.display_name))?;
+    let mmproj_path = state
+        .resolve_model_file_by_role(&spec, "mmproj")
+        .ok_or_else(|| format!("ERR_MODEL_NOT_INSTALLED: '{}' 비전 프로젝터(mmproj) 파일을 찾을 수 없습니다.", spec.display_name))?;
+
+    let (gpu_bin, cpu_bin_opt) = state.resolve_llama_binaries();
+    let cpu_bin = cpu_bin_opt.ok_or_else(|| {
+        "llama-server 실행 엔진을 찾을 수 없습니다. [모델 허브]에서 필수 엔진을 설치해 주세요."
+            .to_string()
+    })?;
+
+    let _ = app.emit(
+        "voxforge-event",
+        AppEvent::StageSwitched {
+            stage: "pdf_vision".into(),
+            model_id: spec.model_id.clone(),
+        },
+    );
+
+    let handle = LlamaServerHandle::start_adaptive(&LlamaServerLaunchConfig {
+        gpu_binary: gpu_bin,
+        cpu_binary: cpu_bin,
+        model_path,
+        mmproj_path: Some(mmproj_path),
+        ctx_size: spec.default_ctx.max(8192),
+        threads: state.effective_threads(),
+        try_gpu: state.should_try_gpu(),
+        extra_args: spec.extra_args.clone(),
+    })
+    .await
+    .map_err(err_str)?;
+
+    if let Some(reason) = &handle.fallback_reason {
+        let _ = app.emit(
+            "voxforge-event",
+            AppEvent::ComputeFallbackToCpu {
+                stage: "pdf_vision".into(),
+                reason: reason.clone(),
+            },
+        );
+    }
+
+    let active_device = handle.active_device.clone();
+    let client = handle.client();
+    let protocol = PdfVisionProtocol::from_backend_str(&spec.backend);
+
+    let mut page_mds = Vec::with_capacity(page_nums.len());
+    for (idx, &pnum) in page_nums.iter().enumerate() {
+        let _ = app.emit(
+            "voxforge-event",
+            AppEvent::PdfVisionProgress {
+                model_id: spec.model_id.clone(),
+                current_page: idx + 1,
+                total_pages,
+                phase: format!("page_{}", pnum),
+            },
+        );
+        let owned_page;
+        let page_ref: &RenderedPdfPage = if let Some(pre) = pre_rendered.and_then(|s| s.get(idx)) {
+            pre
+        } else {
+            let p = pdf_path.to_path_buf();
+            let mut rendered =
+                tokio::task::spawn_blocking(move || render_pdf_pages_subset(&p, &[pnum], dpi))
+                    .await
+                    .map_err(|e| format!("PDF 렌더링 스레드 오류: {}", e))?
+                    .map_err(err_str)?;
+            owned_page = rendered
+                .pop()
+                .ok_or_else(|| format!("{}페이지 렌더링 결과가 비어 있습니다.", pnum))?;
+            &owned_page
+        };
+
+        let md = convert_single_page_with_vision(
+            protocol,
+            Some(&client),
+            None,
+            page_ref,
+            include_image_descriptions,
+        )
+        .await
+        .map_err(err_str)?;
+        if !md.trim().is_empty() {
+            page_mds.push(md);
+        }
+    }
+
+    // Strict Exclusive RAM 보호: 비전 서버 프로세스를 즉시 종료·해제
+    drop(handle);
+
+    let _ = app.emit(
+        "voxforge-event",
+        AppEvent::PdfVisionProgress {
+            model_id: spec.model_id.clone(),
+            current_page: total_pages,
+            total_pages,
+            phase: "completed".into(),
+        },
+    );
+
+    let joined = clean_pdf_markdown(&page_mds.join("\n\n"));
+    Ok(PdfVisionRunResult {
+        display_name: spec.display_name,
+        active_device,
+        elapsed_ms: t0.elapsed().as_millis() as u64,
+        pages_processed: page_nums.len(),
+        markdown: joined,
+    })
+}
+
+#[tauri::command]
+pub async fn inspect_pdf_document(pdf_path: String) -> Result<PdfInspectInfo, String> {
+    let p = PathBuf::from(pdf_path);
+    tokio::task::spawn_blocking(move || inspect_pdf_file(&p))
+        .await
+        .map_err(|e| format!("PDF 점검 스레드 오류: {}", e))?
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn compare_pdf_to_markdown(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    req: PdfCompareRequest,
+) -> Result<Vec<PdfCompareEntry>, String> {
+    let pdf_path = PathBuf::from(&req.pdf_path);
+    if !pdf_path.exists() {
+        return Err(format!("PDF 파일을 찾을 수 없습니다: {}", req.pdf_path));
+    }
+    if req.engine_ids.is_empty() {
+        return Err("비교할 PDF 변환 모델을 1개 이상 선택해 주세요.".into());
+    }
+
+    let p_inspect = pdf_path.clone();
+    let info = tokio::task::spawn_blocking(move || inspect_pdf_file(&p_inspect))
+        .await
+        .map_err(|e| format!("PDF 점검 스레드 오류: {}", e))?
+        .map_err(err_str)?;
+
+    // 비교 테스트는 최대 10페이지까지 공정하게 동일 래스터 이미지로 비교
+    let page_nums: Vec<u32> = parse_page_range_spec(&req.page_range, info.page_count)
+        .into_iter()
+        .take(10)
+        .collect();
+    let dpi = req.dpi.unwrap_or(150.0).clamp(96.0, 220.0);
+    let include_img = req.include_image_descriptions.unwrap_or(true);
+
+    let needs_raster = req.engine_ids.iter().any(|id| id != "unpdf_fast_builtin");
+    let pre_rendered = if needs_raster {
+        let p_r = pdf_path.clone();
+        let nums_r = page_nums.clone();
+        Some(
+            tokio::task::spawn_blocking(move || render_pdf_pages_subset(&p_r, &nums_r, dpi))
+                .await
+                .map_err(|e| format!("PDF 래스터 스레드 오류: {}", e))?
+                .map_err(err_str)?,
+        )
+    } else {
+        None
+    };
+
+    let mut entries = Vec::with_capacity(req.engine_ids.len());
+    for engine_id in &req.engine_ids {
+        let fallback_name = match engine_id.as_str() {
+            "unpdf_fast_builtin" => "내장 고속 unpdf".into(),
+            "gemini_flash_api" => "Google Gemini Flash API".into(),
+            "external_openai_vision" => "외부 로컬 Vision 서버".into(),
+            other => state
+                .find_model_spec(other)
+                .map(|s| s.display_name)
+                .unwrap_or_else(|| other.to_string()),
+        };
+
+        match run_pdf_vision_engine(
+            &app,
+            &state,
+            engine_id,
+            &pdf_path,
+            &page_nums,
+            pre_rendered.as_deref(),
+            dpi,
+            include_img,
+            req.gemini_config.as_ref(),
+            req.external_openai_config.as_ref(),
+        )
+        .await
+        {
+            Ok(res) => {
+                let metrics = compute_markdown_metrics(&res.markdown);
+                entries.push(PdfCompareEntry {
+                    engine_id: engine_id.clone(),
+                    display_name: res.display_name,
+                    status: "ok".into(),
+                    active_device: res.active_device,
+                    elapsed_ms: res.elapsed_ms,
+                    pages_processed: res.pages_processed,
+                    metrics,
+                    markdown: res.markdown,
+                    error_message: None,
+                });
+            }
+            Err(err_msg) => {
+                let status = if err_msg.contains("ERR_MODEL_NOT_INSTALLED") {
+                    "not_installed"
+                } else {
+                    "error"
+                };
+                entries.push(PdfCompareEntry {
+                    engine_id: engine_id.clone(),
+                    display_name: fallback_name,
+                    status: status.into(),
+                    active_device: "-".into(),
+                    elapsed_ms: 0,
+                    pages_processed: 0,
+                    metrics: compute_markdown_metrics(""),
+                    markdown: String::new(),
+                    error_message: Some(
+                        err_msg
+                            .trim_start_matches("ERR_MODEL_NOT_INSTALLED:")
+                            .trim()
+                            .to_string(),
+                    ),
+                });
+            }
+        }
+    }
+
+    Ok(entries)
+}
+
+#[tauri::command]
+pub async fn reconvert_project_pdf_with_vision(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    project_id: String,
+    engine_id: String,
+    dpi: Option<f32>,
+    include_image_descriptions: Option<bool>,
+    external_cfg: Option<ExternalVisionConfig>,
+) -> Result<PdfReconvertSummary, String> {
+    let workspace_dir = state.current_data_root().join("workspaces").join(&project_id);
+    let chapters_md_dir = workspace_dir.join("chapters_md");
+    let pdb = DbHandle::open_project(&workspace_dir.join("project.sqlite")).map_err(err_str)?;
+
+    let source_pdf_path = {
+        let conn = pdb.conn.lock().await;
+        get_project_meta(&conn, "source_pdf_path")
+            .ok()
+            .flatten()
+            .and_then(|j| serde_json::from_str::<String>(&j).ok())
+    }
+    .ok_or_else(|| "이 프로젝트에는 원본 PDF 파일 경로가 기록되어 있지 않습니다.".to_string())?;
+
+    let pdf_path = PathBuf::from(&source_pdf_path);
+    if !pdf_path.exists() {
+        return Err(format!(
+            "원본 PDF 파일을 찾을 수 없습니다 (이동 또는 삭제됨): {}",
+            source_pdf_path
+        ));
+    }
+
+    let p_inspect = pdf_path.clone();
+    let info = tokio::task::spawn_blocking(move || inspect_pdf_file(&p_inspect))
+        .await
+        .map_err(|e| format!("PDF 점검 스레드 오류: {}", e))?
+        .map_err(err_str)?;
+
+    let page_nums: Vec<u32> = (1..=info.page_count).collect();
+    let eff_dpi = dpi.unwrap_or(150.0).clamp(96.0, 220.0);
+    let include_img = include_image_descriptions.unwrap_or(true);
+    let (gemini_cfg, ext_openai_cfg) = if engine_id == "gemini_flash_api" {
+        (external_cfg.as_ref(), None)
+    } else {
+        (None, external_cfg.as_ref())
+    };
+
+    // 대용량 PDF에서도 메모리 폭주를 막기 위해 1페이지씩 스트리밍 래스터화(pre_rendered = None)
+    let run_res = run_pdf_vision_engine(
+        &app,
+        &state,
+        &engine_id,
+        &pdf_path,
+        &page_nums,
+        None,
+        eff_dpi,
+        include_img,
+        gemini_cfg,
+        ext_openai_cfg,
+    )
+    .await?;
+
+    let title = pdf_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("PDF 책")
+        .to_string();
+    let opts = ImportOptions::default();
+    let book = build_parsed_book_from_markdown(&title, "pdf", &run_res.markdown, &opts, None);
+    let metrics = compute_markdown_metrics(&run_res.markdown);
+
+    // 정규화 Markdown 및 챕터별 .md 덮어쓰기
+    let _ = std::fs::create_dir_all(&chapters_md_dir);
+    if let Ok(rd) = std::fs::read_dir(&chapters_md_dir) {
+        for ent in rd.flatten() {
+            let _ = std::fs::remove_file(ent.path());
+        }
+    }
+    std::fs::write(
+        workspace_dir.join("source_normalized.md"),
+        &book.normalized_markdown,
+    )
+    .map_err(|e| e.to_string())?;
+    for ch in &book.chapters {
+        let ch_md_path = chapters_md_dir.join(format!("ch{:03}.md", ch.chapter_idx));
+        let md_src = if !ch.markdown_content.trim().is_empty() {
+            &ch.markdown_content
+        } else {
+            &ch.raw_text
+        };
+        let _ = std::fs::write(ch_md_path, md_src);
+    }
+
+    // SQLite 챕터·청크 재생성 (기존 설정·화자 테이블 보존)
+    let mut total_chunks = 0usize;
+    {
+        let mut conn = pdb.conn.lock().await;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM chunks", [])
+            .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM chapters", [])
+            .map_err(|e| e.to_string())?;
+
+        for ch in &book.chapters {
+            tx.execute(
+                "INSERT INTO chapters (chapter_idx, title, is_included, source_filename)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    ch.chapter_idx,
+                    ch.title,
+                    if ch.is_included { 1 } else { 0 },
+                    ch.source_filename
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+
+            let lines = analyze_chapter_rule_based(&ch.raw_text, &opts, &[]);
+            total_chunks += lines.len();
+            for (i, line) in lines.iter().enumerate() {
+                let cid = format!("ch{}_seq{:04}", ch.chapter_idx, i + 1);
+                tx.execute(
+                    "INSERT INTO chunks (
+                        chunk_id, chapter_idx, seq_idx, lang, speaker_id, speaker_confidence,
+                        emotion, is_monologue, continuation, speed_rate, pause_after_ms,
+                        display_text, tts_input_text, verify_ref_text, content_hash, status
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 1.0, ?9, ?10, ?11, ?12, ?13, ?14)",
+                    params![
+                        cid,
+                        ch.chapter_idx,
+                        (i + 1) as i32,
+                        line.lang,
+                        line.speaker_id,
+                        line.speaker_confidence,
+                        line.emotion.as_str(),
+                        if line.is_monologue { 1 } else { 0 },
+                        line.pause_after_ms,
+                        line.display_text,
+                        line.tts_input_text,
+                        line.verify_ref_text,
+                        line.content_hash,
+                        line.status.as_str(),
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+    }
+
+    Ok(PdfReconvertSummary {
+        engine_id,
+        display_name: run_res.display_name,
+        active_device: run_res.active_device,
+        pages_processed: run_res.pages_processed,
+        chapters_count: book.chapters.len(),
+        total_chunks,
+        elapsed_ms: run_res.elapsed_ms,
+        metrics,
+    })
+}
+
+#[tauri::command]
+pub async fn create_project_from_markdown_result(
+    state: State<'_, AppState>,
+    title: String,
+    markdown: String,
+    source_pdf_path: Option<String>,
+    options: Option<ImportOptions>,
+) -> Result<ProjectSummary, String> {
+    if markdown.trim().is_empty() {
+        return Err("변환된 Markdown 내용이 비어 있습니다.".into());
+    }
+    let opts = options.unwrap_or_default();
+    let fmt = if source_pdf_path.is_some() { "pdf" } else { "md" };
+    let book = build_parsed_book_from_markdown(&title, fmt, &markdown, &opts, None);
+    let summary = persist_parsed_book(&state, book, &opts).await?;
+    if let Some(pdf_src) = source_pdf_path {
+        if !pdf_src.trim().is_empty() {
+            save_project_source_pdf_path(&state, &summary.project_id, &pdf_src).await;
+        }
+    }
+    Ok(summary)
+}
+
+#[tauri::command]
+pub async fn save_text_to_file(dest: String, content: String) -> Result<(), String> {
+    std::fs::write(Path::new(&dest), content).map_err(|e| format!("파일 저장 실패: {}", e))
 }

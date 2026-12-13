@@ -87,12 +87,22 @@ export function App() {
           const label =
             ev.stage === "llm_analysis"
               ? `책 분석·번역 AI 가동 중 (${ev.model_id})`
+              : ev.stage === "pdf_vision"
+              ? `PDF 정밀 비전 변환 AI 가동 중 (${ev.model_id})`
               : ev.stage === "tts_synthesis"
               ? `목소리 AI 가동 중 (${ev.model_id})`
               : ev.stage === "asr_verify"
               ? `발음 검수 AI 가동 중 (${ev.model_id})`
               : `${ev.stage} (${ev.model_id})`;
           setActiveStageNotice(label);
+        } else if (ev.kind === "PdfVisionProgress") {
+          if (ev.phase === "completed") {
+            setActiveStageNotice(null);
+          } else {
+            setActiveStageNotice(
+              `PDF 정밀 변환 중 (${ev.model_id}): ${ev.current_page} / ${ev.total_pages}페이지 처리 중...`
+            );
+          }
         } else if (ev.kind === "LlmPrefillHeartbeat") {
           if (ev.phase === "completed") {
             setActiveStageNotice(null);

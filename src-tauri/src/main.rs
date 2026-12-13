@@ -112,6 +112,11 @@ fn main() {
             commands::run_benchmark,
             commands::export_bench_report,
             commands::allow_data_directory_scope,
+            commands::inspect_pdf_document,
+            commands::compare_pdf_to_markdown,
+            commands::reconvert_project_pdf_with_vision,
+            commands::create_project_from_markdown_result,
+            commands::save_text_to_file,
         ])
         .run(tauri::generate_context!())
         .expect("VoxForge Tauri 애플리케이션 실행 실패");

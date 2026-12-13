@@ -28,6 +28,7 @@ const ROLE_LABELS: Record<ModelRole, string> = {
   TtsAnchor: "2. 목소리 AI",
   AsrVerifier: "3. 발음 · 번역 검수 AI (ASR)",
   SpeakerGuard: "3. 화자 음색 지문 감시 AI (256D)",
+  PdfVisionOcr: "4. PDF 정밀 변환 AI (OCR · 수식 · 표)",
 };
 
 export function ModelHubPage() {
@@ -322,27 +323,53 @@ export function ModelHubPage() {
         )}
       </section>
 
-      {/* 통합 역할 필터 칩 (목소리 창조 모델은 2. 목소리 AI로 통합!) */}
-      <div className="flex flex-wrap gap-2">
-        {[
-          ["ALL", "전체"],
-          ["LlmAnalysis", "1. 책 분석 · 번역 AI"],
-          ["TtsMain", "2. 목소리 AI (낭독 · 창조 통합)"],
-          ["VERIFY_GROUP", "3. 발음 · 음색 검수 AI"],
-        ].map(([k, label]) => (
+      {/* 통합 역할 필터 칩 (목소리 창조 모델은 2. 목소리 AI로 통합, 4. PDF 정밀 변환 AI 추가) */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap gap-2">
+          {[
+            ["ALL", "전체"],
+            ["LlmAnalysis", "1. 책 분석 · 번역 AI"],
+            ["TtsMain", "2. 목소리 AI (낭독 · 창조 통합)"],
+            ["VERIFY_GROUP", "3. 발음 · 음색 검수 AI"],
+            ["PdfVisionOcr", "4. PDF 정밀 변환 AI (OCR · 수식 · 표)"],
+          ].map(([k, label]) => (
+            <button
+              key={k}
+              onClick={() => setRoleFilter(k)}
+              className={`px-3 py-1.5 rounded-full text-xs font-semibold ${
+                roleFilter === k
+                  ? "bg-[var(--color-accent-500)] text-[#121316]"
+                  : "bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] text-[var(--color-text-secondary)]"
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        {roleFilter === "PdfVisionOcr" && (
           <button
-            key={k}
-            onClick={() => setRoleFilter(k)}
-            className={`px-3 py-1.5 rounded-full text-xs font-semibold ${
-              roleFilter === k
-                ? "bg-[var(--color-accent-500)] text-[#121316]"
-                : "bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] text-[var(--color-text-secondary)]"
-            }`}
+            onClick={() => useAppStore.getState().setTab("bench")}
+            className="px-3 py-1.5 rounded-xl bg-[var(--color-accent-soft)] text-[var(--color-accent-500)] border border-[var(--color-accent-500)]/40 text-xs font-bold"
           >
-            {label}
+            📄 PDF → MD 비교실에서 내 문서 테스트 →
           </button>
-        ))}
+        )}
       </div>
+
+      {roleFilter === "PdfVisionOcr" && (
+        <div className="p-3.5 rounded-xl bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] text-xs text-[var(--color-text-secondary)] space-y-1">
+          <div className="font-bold text-[var(--color-text-primary)]">
+            💡 하이브리드 PDF → Markdown 정밀 변환 가이드 (Zero-Python 네이티브 GGUF)
+          </div>
+          <p>
+            • <b>일반 텍스트 PDF</b>: 내장 고속 <code>unpdf</code>(0GB)가 1초 만에 무료 변환 ·{" "}
+            <b>한국어/스캔/CPU 겸용</b>: <b>Surya OCR 2.5</b>(Marker 계열) ·{" "}
+            <b>수식·다단 논문·한중일</b>: <b>MinerU 2.5 Pro 1.2B</b> ·{" "}
+            <b>그림·도표 설명+최고 품질(GPU)</b>: <b>Chandra OCR 2</b> ·{" "}
+            <b>영문 표 초경량 CPU</b>: <b>Granite-Docling 258M</b>(IBM Docling)
+          </p>
+        </div>
+      )}
 
       {/* 모델 카드 그리드 */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">

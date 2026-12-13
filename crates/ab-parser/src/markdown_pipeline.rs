@@ -59,10 +59,53 @@ pub fn detect_dominant_language(text: &str) -> &'static str {
     }
 }
 
+static RE_MD_DISPLAY_MATH_BLOCK: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?s)\$\$([^$]+)\$\$").unwrap());
+static RE_MD_MATH_SPAN: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"\$\$[^$]+\$\$|\$[^$]+\$").unwrap());
+static RE_MD_TABLE_DIVIDER: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"^\|?[\s:]*-{2,}[\s:]*(?:\|[\s:]*-{2,}[\s:]*)+\|?$").unwrap());
+
+fn strip_md_emphasis_preserving_math(line: &str) -> String {
+    if !line.contains('$') {
+        let no_ticks = line.replace('`', "");
+        return RE_MD_BOLD_ITALIC.replace_all(&no_ticks, "").into_owned();
+    }
+    let mut out = String::with_capacity(line.len());
+    let mut last = 0usize;
+    for m in RE_MD_MATH_SPAN.find_iter(line) {
+        if m.start() > last {
+            let outside = line[last..m.start()].replace('`', "");
+            out.push_str(&RE_MD_BOLD_ITALIC.replace_all(&outside, ""));
+        }
+        // 수식 구간($...$, $$...$$) 내부의 _ / * / ^ 기호는 ab-math 변환을 위해 원형 보존
+        out.push_str(m.as_str());
+        last = m.end();
+    }
+    if last < line.len() {
+        let tail = line[last..].replace('`', "");
+        out.push_str(&RE_MD_BOLD_ITALIC.replace_all(&tail, ""));
+    }
+    out
+}
+
 /// 정규화 Markdown → 낭독/규칙 분석용 순수 텍스트 (마크다운 기호 제거, `---`는 장면 휴지 토큰화)
 pub fn markdown_to_speech_plain_text(md: &str) -> String {
     let normalized = md.replace("\r\n", "\n").replace('\r', "\n");
-    let step_hr = RE_MD_HR.replace_all(&normalized, "\n__SCENE_PAUSE_1500MS__\n");
+    // 여러 줄 블록 수식($$\n...\n$$)을 단일 줄로 합쳐 줄 단위 화자·수식 분석에서 깨지지 않도록 보존
+    let collapsed_math = RE_MD_DISPLAY_MATH_BLOCK
+        .replace_all(&normalized, |caps: &regex::Captures| {
+            let inner = caps
+                .get(1)
+                .map(|m| m.as_str())
+                .unwrap_or("")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("\n$${}$$\n", inner)
+        })
+        .into_owned();
+    let step_hr = RE_MD_HR.replace_all(&collapsed_math, "\n__SCENE_PAUSE_1500MS__\n");
 
     let mut out_lines = Vec::new();
     for raw_line in step_hr.lines() {
@@ -75,6 +118,10 @@ pub fn markdown_to_speech_plain_text(md: &str) -> String {
             out_lines.push("__SCENE_PAUSE_1500MS__".into());
             continue;
         }
+        // Markdown 표 구분선(`| --- | --- |`)은 낭독에서 제외
+        if RE_MD_TABLE_DIVIDER.is_match(line) {
+            continue;
+        }
 
         // Heading prefix strip (`## 제1장` -> `제1장`)
         let mut s = if let Some(caps) = RE_MD_HEADING.captures(line) {
@@ -83,9 +130,20 @@ pub fn markdown_to_speech_plain_text(md: &str) -> String {
             line.to_string()
         };
 
-        // Blockquote prefix strip (`> 대사` -> `대사`)
+        // Blockquote prefix strip (`> 대사`, `> [그림 설명] ...` -> `대사`, `[그림 설명] ...`)
         while let Some(rest) = s.strip_prefix('>') {
             s = rest.trim_start().to_string();
+        }
+
+        // Markdown 표 데이터 행(`| 항목 | 값 |`) -> 자연스러운 쉼표 구분 낭독문
+        if s.starts_with('|') && s.ends_with('|') && s.matches('|').count() >= 2 {
+            let cells: Vec<&str> = s
+                .trim_matches('|')
+                .split('|')
+                .map(|c| c.trim())
+                .filter(|c| !c.is_empty())
+                .collect();
+            s = cells.join(", ");
         }
 
         // Unordered bullet strip (`- 항목` / `* 항목`)
@@ -108,9 +166,8 @@ pub fn markdown_to_speech_plain_text(md: &str) -> String {
         // Links `[텍스트](url)` -> `텍스트`
         s = RE_MD_LINK.replace_all(&s, "$1").into_owned();
 
-        // Inline code backticks & emphasis markers
-        s = s.replace('`', "");
-        s = RE_MD_BOLD_ITALIC.replace_all(&s, "").into_owned();
+        // Inline code backticks & emphasis markers (수식 내부 _ / * 기호는 보존)
+        s = strip_md_emphasis_preserving_math(&s);
 
         let trimmed = s.trim();
         if !trimmed.is_empty() {
@@ -145,6 +202,11 @@ pub fn clean_pdf_markdown(raw_md: &str) -> String {
             && char_len <= 45
             && !is_dialogue
             && !t.starts_with('#')
+            && !t.starts_with('|')
+            && !t.starts_with("$$")
+            && !t.starts_with('>')
+            && !t.starts_with("```")
+            && !RE_MD_HR.is_match(t)
             && !RE_CHAPTER_HEADING.is_match(t)
         {
             *freq.entry(t.to_string()).or_insert(0) += 1;
@@ -177,12 +239,52 @@ pub fn clean_pdf_markdown(raw_md: &str) -> String {
         filtered.push(t.to_string());
     }
 
-    // 3. 마크다운 구조 보존 Reflow
+    // 3. 마크다운 구조 보존 Reflow (표·블록 수식·코드블록은 원형 보존)
     let mut blocks: Vec<String> = Vec::new();
     let mut cur = String::new();
+    let mut in_display_math = false;
+    let mut math_buf: Vec<String> = Vec::new();
+    let mut table_buf: Vec<String> = Vec::new();
 
     for line in filtered {
         let t = line.trim();
+
+        // 블록 수식 ($$ ... $$) 원형 보존
+        if in_display_math {
+            math_buf.push(t.to_string());
+            if t == "$$" || (t.ends_with("$$") && t.len() > 2) {
+                blocks.push(math_buf.join("\n"));
+                math_buf.clear();
+                in_display_math = false;
+            }
+            continue;
+        }
+        if t == "$$" || (t.starts_with("$$") && !t[2..].contains("$$")) {
+            if !cur.is_empty() {
+                blocks.push(std::mem::take(&mut cur));
+            }
+            if !table_buf.is_empty() {
+                blocks.push(table_buf.join("\n"));
+                table_buf.clear();
+            }
+            in_display_math = true;
+            math_buf.push(t.to_string());
+            continue;
+        }
+
+        // Markdown 표 행 연속 블록 보존
+        let is_table_row = t.starts_with('|') && t.contains('|');
+        if is_table_row {
+            if !cur.is_empty() {
+                blocks.push(std::mem::take(&mut cur));
+            }
+            table_buf.push(t.to_string());
+            continue;
+        } else if !table_buf.is_empty() {
+            blocks.push(table_buf.join("\n"));
+            table_buf.clear();
+        }
+
         if t.is_empty() {
             if !cur.is_empty() {
                 blocks.push(std::mem::take(&mut cur));
@@ -195,6 +297,7 @@ pub fn clean_pdf_markdown(raw_md: &str) -> String {
         let is_hr = RE_MD_HR.is_match(t);
         let is_quote_block = t.starts_with('>');
         let is_list_item = t.starts_with("- ") || t.starts_with("* ");
+        let is_single_line_display_math = t.starts_with("$$") && t.ends_with("$$") && t.len() > 4;
         let starts_dialogue = t.starts_with('"')
             || t.starts_with('“')
             || t.starts_with('\'')
@@ -202,7 +305,13 @@ pub fn clean_pdf_markdown(raw_md: &str) -> String {
             || t.starts_with('[')
             || t.starts_with('【');
 
-        if is_md_heading || is_chapter_line || is_hr || is_quote_block || is_list_item {
+        if is_md_heading
+            || is_chapter_line
+            || is_hr
+            || is_quote_block
+            || is_list_item
+            || is_single_line_display_math
+        {
             if !cur.is_empty() {
                 blocks.push(std::mem::take(&mut cur));
             }
@@ -242,6 +351,12 @@ pub fn clean_pdf_markdown(raw_md: &str) -> String {
     }
     if !cur.is_empty() {
         blocks.push(cur);
+    }
+    if !math_buf.is_empty() {
+        blocks.push(math_buf.join("\n"));
+    }
+    if !table_buf.is_empty() {
+        blocks.push(table_buf.join("\n"));
     }
 
     RE_MULTI_BLANK
@@ -784,5 +899,35 @@ Page 3
         assert_eq!(detect_dominant_language("The cold wind blew across the ancient ridge."), "en");
         assert_eq!(detect_dominant_language("静かな夜に星が降ってくる物語です。"), "ja");
         assert_eq!(detect_dominant_language("这是一个关于星辰与古老钟楼的传奇故事。"), "zh");
+    }
+
+    #[test]
+    fn preserves_display_math_tables_and_image_descriptions_for_speech() {
+        let md = r#"
+## 수식과 표
+
+**강조**와 $\sum_{i=1}^{n} x_i$ 식이 있다.
+
+$$
+\int_{0}^{\infty} e^{-x} dx = 1
+$$
+
+> [그림 설명] 연도별 매출 증가를 보여주는 막대 그래프
+
+| 연도 | 매출 |
+| --- | --- |
+| 2025 | 100억 |
+"#;
+        let cleaned = clean_pdf_markdown(md);
+        assert!(cleaned.contains("$$"), "cleaned: {}", cleaned);
+        assert!(cleaned.contains("| 연도 | 매출 |"), "cleaned: {}", cleaned);
+
+        let speech = markdown_to_speech_plain_text(&cleaned);
+        assert!(speech.contains(r"$\sum_{i=1}^{n} x_i$"), "math underscores lost: {}", speech);
+        assert!(speech.contains(r"$$\int_{0}^{\infty} e^{-x} dx = 1$$"), "display math broken: {}", speech);
+        assert!(speech.contains("[그림 설명] 연도별 매출 증가를 보여주는 막대 그래프"), "image caption lost: {}", speech);
+        assert!(speech.contains("2025, 100억"), "table row broken: {}", speech);
+        assert!(!speech.contains("---"), "table divider leaked: {}", speech);
+        assert!(!speech.contains("**"), "bold markers leaked: {}", speech);
     }
 }

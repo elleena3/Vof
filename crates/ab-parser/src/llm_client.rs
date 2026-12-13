@@ -69,6 +69,7 @@ pub struct LlamaServerLaunchConfig {
     pub gpu_binary: Option<PathBuf>,
     pub cpu_binary: PathBuf,
     pub model_path: PathBuf,
+    pub mmproj_path: Option<PathBuf>,
     pub ctx_size: u32,
     pub threads: usize,
     pub try_gpu: bool,
@@ -95,6 +96,7 @@ impl LlamaServerHandle {
                     match Self::spawn_and_wait(
                         gpu_bin,
                         &cfg.model_path,
+                        cfg.mmproj_path.as_deref(),
                         cfg.ctx_size,
                         cfg.threads,
                         99,
@@ -118,6 +120,7 @@ impl LlamaServerHandle {
         Self::spawn_and_wait(
             &cfg.cpu_binary,
             &cfg.model_path,
+            cfg.mmproj_path.as_deref(),
             cfg.ctx_size,
             cfg.threads,
             0,
@@ -132,6 +135,7 @@ impl LlamaServerHandle {
     async fn spawn_and_wait(
         binary: &Path,
         model_path: &Path,
+        mmproj_path: Option<&Path>,
         ctx_size: u32,
         threads: usize,
         n_gpu_layers: i32,
@@ -160,6 +164,10 @@ impl LlamaServerHandle {
             "--parallel".to_string(),
             "1".to_string(),
         ];
+        if let Some(mmproj) = mmproj_path {
+            args.push("--mmproj".to_string());
+            args.push(mmproj.to_string_lossy().to_string());
+        }
         args.extend(extra_args.iter().cloned());
 
         let work_dir = binary.parent();
@@ -210,28 +218,49 @@ impl LlamaServerHandle {
         LlamaHttpClient {
             base_url: self.base_url.clone(),
             bearer_token: self.bearer_token.clone(),
+            model_name: "local-gguf".to_string(),
             http: self.http.clone(),
         }
     }
 }
 
-/// llama-server OpenAI-compatible HTTP 클라이언트 (테스트/모킹 용이)
+/// llama-server OpenAI-compatible HTTP 클라이언트 (텍스트 LLM + 멀티모달 Vision OCR 겸용)
 #[derive(Clone)]
 pub struct LlamaHttpClient {
     base_url: String,
     bearer_token: String,
+    model_name: String,
     http: reqwest::Client,
 }
 
 impl LlamaHttpClient {
     pub fn new(base_url: String, bearer_token: String) -> Self {
+        Self::new_with_model(base_url, bearer_token, "local-gguf".to_string())
+    }
+
+    pub fn new_with_model(base_url: String, bearer_token: String, model_name: String) -> Self {
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             bearer_token,
+            model_name: if model_name.trim().is_empty() {
+                "local-gguf".to_string()
+            } else {
+                model_name
+            },
             http: reqwest::Client::builder()
-                .timeout(Duration::from_secs(240))
+                .timeout(Duration::from_secs(300))
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new()),
+        }
+    }
+
+    fn completions_endpoint(&self) -> String {
+        if self.base_url.ends_with("/v1/chat/completions") {
+            self.base_url.clone()
+        } else if self.base_url.ends_with("/v1") {
+            format!("{}/chat/completions", self.base_url)
+        } else {
+            format!("{}/v1/chat/completions", self.base_url)
         }
     }
 
@@ -247,7 +276,7 @@ impl LlamaHttpClient {
         max_tokens: u32,
     ) -> Result<String> {
         let body = serde_json::json!({
-            "model": "local-gguf",
+            "model": self.model_name,
             "temperature": 0.15,
             "top_p": 0.9,
             "max_tokens": max_tokens,
@@ -258,11 +287,11 @@ impl LlamaHttpClient {
             ]
         });
 
-        let resp = self
-            .http
-            .post(format!("{}/v1/chat/completions", self.base_url))
-            .bearer_auth(&self.bearer_token)
-            .json(&body)
+        let mut req = self.http.post(self.completions_endpoint()).json(&body);
+        if !self.bearer_token.trim().is_empty() {
+            req = req.bearer_auth(&self.bearer_token);
+        }
+        let resp = req
             .send()
             .await
             .context("llama-server HTTP 호출 실패")?
@@ -274,6 +303,67 @@ impl LlamaHttpClient {
             .pointer("/choices/0/message/content")
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow::anyhow!("LLM 응답에서 message.content를 찾을 수 없습니다"))?;
+        Ok(content.to_string())
+    }
+
+    /// 멀티모달 비전(VLM) OpenAI-compatible `/v1/chat/completions` 호출 (PNG base64 이미지 + 텍스트 프롬프트)
+    pub async fn chat_vision_png(
+        &self,
+        system_prompt: Option<&str>,
+        user_prompt: &str,
+        png_base64: &str,
+        max_tokens: u32,
+        temperature: f32,
+    ) -> Result<String> {
+        let data_url = format!("data:image/png;base64,{}", png_base64);
+        let mut messages = Vec::new();
+        if let Some(sys) = system_prompt.filter(|s| !s.trim().is_empty()) {
+            messages.push(serde_json::json!({
+                "role": "system",
+                "content": sys
+            }));
+        }
+        messages.push(serde_json::json!({
+            "role": "user",
+            "content": [
+                {
+                    "type": "image_url",
+                    "image_url": { "url": data_url }
+                },
+                {
+                    "type": "text",
+                    "text": user_prompt
+                }
+            ]
+        }));
+
+        let body = serde_json::json!({
+            "model": self.model_name,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "messages": messages
+        });
+
+        let mut req = self.http.post(self.completions_endpoint()).json(&body);
+        if !self.bearer_token.trim().is_empty() {
+            req = req.bearer_auth(&self.bearer_token);
+        }
+        let resp = req
+            .send()
+            .await
+            .context("비전 OCR 서버 HTTP 호출 실패")?;
+        let status = resp.status();
+        if !status.is_success() {
+            let err_body = resp.text().await.unwrap_or_default();
+            let snippet: String = err_body.chars().take(240).collect();
+            bail!("비전 OCR 서버 HTTP {} 오류: {}", status.as_u16(), snippet);
+        }
+
+        let val: serde_json::Value = resp.json().await?;
+        let content = val
+            .pointer("/choices/0/message/content")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow::anyhow!("비전 OCR 응답에서 message.content를 찾을 수 없습니다"))?;
         Ok(content.to_string())
     }
 }

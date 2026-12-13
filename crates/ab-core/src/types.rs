@@ -147,6 +147,7 @@ pub enum ModelRole {
     TtsMain,
     AsrVerifier,
     SpeakerGuard,
+    PdfVisionOcr,
 }
 
 impl ModelRole {
@@ -157,6 +158,7 @@ impl ModelRole {
             Self::TtsMain => "TtsMain",
             Self::AsrVerifier => "AsrVerifier",
             Self::SpeakerGuard => "SpeakerGuard",
+            Self::PdfVisionOcr => "PdfVisionOcr",
         }
     }
 }
@@ -511,6 +513,12 @@ pub enum AppEvent {
     LlmPrefillHeartbeat {
         chapter_idx: i32,
         elapsed_sec: u64,
+        phase: String,
+    },
+    PdfVisionProgress {
+        model_id: String,
+        current_page: usize,
+        total_pages: usize,
         phase: String,
     },
     StageSwitched {

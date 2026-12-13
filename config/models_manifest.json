@@ -1,6 +1,6 @@
 {
-  "manifest_version": "2026.12.4",
-  "updated_at": "2026-12-13T00:00:00Z",
+  "manifest_version": "2026.12.5",
+  "updated_at": "2026-12-13T02:00:00Z",
   "models": [
     {
       "model_id": "rule_based_parser",
@@ -618,6 +618,225 @@
           "urls": [
             "https://huggingface.co/Alkd/speaker-embedding-onnx/resolve/main/wespeaker_voxceleb_resnet34_lm.onnx",
             "https://hf-mirror.com/Alkd/speaker-embedding-onnx/resolve/main/wespeaker_voxceleb_resnet34_lm.onnx"
+          ]
+        }
+      ]
+    },
+    {
+      "model_id": "unpdf_fast_builtin",
+      "display_name": "내장 고속 텍스트 PDF → MD (unpdf · 일반 소설·전자책 추천)",
+      "role": "PdfVisionOcr",
+      "backend": "builtin_unpdf",
+      "supported_devices": ["cpu"],
+      "is_new": false,
+      "is_builtin": true,
+      "min_available_ram_gb": 0.2,
+      "min_vram_gb_for_gpu": null,
+      "requires_nvme": false,
+      "min_free_disk_gb": 0.0,
+      "requires_avx2": false,
+      "default_ctx": 0,
+      "extra_args": [],
+      "ple_relative_path": null,
+      "sample_rate": null,
+      "supports_cloning": false,
+      "supports_voice_design": false,
+      "uncensored_verbatim": false,
+      "supported_langs": ["ko", "en", "ja", "zh", "de", "fr", "es"],
+      "scores": { "speed": 5, "quality": 3, "ram_burden": 1 },
+      "tags": ["초고속 1초", "다운로드 불필요", "일반 텍스트 PDF"],
+      "short_guide": "디지털 텍스트가 포함된 소설·에세이·인문서 PDF를 1초 만에 정제된 Markdown으로 변환합니다 (복잡한 2D 수식·스캔 PDF·이미지 설명은 아래 비전 OCR AI를 사용하세요).",
+      "demo_audio_url": null,
+      "files": []
+    },
+    {
+      "model_id": "surya_ocr_25_q8",
+      "display_name": "Surya OCR 2.5 (Marker/Datalab 계열 · 689M · CPU 추천)",
+      "role": "PdfVisionOcr",
+      "backend": "llama_vlm_surya",
+      "supported_devices": ["cpu", "vulkan", "cuda"],
+      "is_new": true,
+      "is_builtin": false,
+      "min_available_ram_gb": 2.5,
+      "min_vram_gb_for_gpu": 2.0,
+      "requires_nvme": false,
+      "min_free_disk_gb": 1.2,
+      "requires_avx2": true,
+      "default_ctx": 16384,
+      "extra_args": ["--jinja", "--special", "-ctk", "q8_0", "-ctv", "q8_0"],
+      "ple_relative_path": null,
+      "sample_rate": null,
+      "supports_cloning": false,
+      "supports_voice_design": false,
+      "uncensored_verbatim": false,
+      "supported_langs": ["ko", "en", "ja", "zh", "de", "fr", "es", "it", "pt", "ru", "vi", "ar"],
+      "scores": { "speed": 4, "quality": 4, "ram_burden": 2 },
+      "tags": ["Marker 핵심엔진", "CPU 추천", "한국어·수식·표", "836MB"],
+      "short_guide": "Marker 제작사(Datalab)의 689M 1-Pass OCR 비전 모델입니다. Python 없이 llama-server로 바로 구동되며 한국어·LaTeX 수식·표·스캔 PDF를 가볍고 빠르게 Markdown으로 변환합니다.",
+      "demo_audio_url": null,
+      "files": [
+        {
+          "relative_path": "ocr/surya-2.5/surya-2.5-Q8_0.gguf",
+          "role_tag": "model_primary",
+          "size_bytes": 628680096,
+          "sha256": "PIN_ON_RELEASE",
+          "urls": [
+            "https://huggingface.co/datalab-to/surya-ocr-2.5-gguf/resolve/main/surya-2.5-Q8_0.gguf",
+            "https://hf-mirror.com/datalab-to/surya-ocr-2.5-gguf/resolve/main/surya-2.5-Q8_0.gguf"
+          ]
+        },
+        {
+          "relative_path": "ocr/surya-2.5/surya-2.5-mmproj.gguf",
+          "role_tag": "mmproj",
+          "size_bytes": 207345920,
+          "sha256": "PIN_ON_RELEASE",
+          "urls": [
+            "https://huggingface.co/datalab-to/surya-ocr-2.5-gguf/resolve/main/surya-2.5-mmproj.gguf",
+            "https://hf-mirror.com/datalab-to/surya-ocr-2.5-gguf/resolve/main/surya-2.5-mmproj.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "model_id": "mineru25_pro_12b",
+      "display_name": "MinerU 2.5 Pro (OpenDataLab · 1.2B · 2단계 수식/표/논문 최강)",
+      "role": "PdfVisionOcr",
+      "backend": "llama_vlm_mineru",
+      "supported_devices": ["cpu", "vulkan", "cuda"],
+      "is_new": true,
+      "is_builtin": false,
+      "min_available_ram_gb": 3.5,
+      "min_vram_gb_for_gpu": 4.0,
+      "requires_nvme": false,
+      "min_free_disk_gb": 2.4,
+      "requires_avx2": true,
+      "default_ctx": 8192,
+      "extra_args": ["--jinja", "-ctk", "q8_0", "-ctv", "q8_0"],
+      "ple_relative_path": null,
+      "sample_rate": null,
+      "supports_cloning": false,
+      "supports_voice_design": false,
+      "uncensored_verbatim": false,
+      "supported_langs": ["ko", "en", "ja", "zh"],
+      "scores": { "speed": 3, "quality": 5, "ram_burden": 2 },
+      "tags": ["MinerU 2.5 Pro", "수식·다단 논문 최강", "2단계 정밀크롭", "Apache-2.0"],
+      "short_guide": "OpenDataLab의 최신 MinerU 2.5 Pro(1.2B, Apache-2.0)입니다. 1단계 전역 레이아웃 검출 후 각 영역(수식·표·그림·본문)을 고해상도 크롭해 정밀 인식하는 2단계 파이프라인으로 논문·전공서에 최강입니다.",
+      "demo_audio_url": null,
+      "files": [
+        {
+          "relative_path": "ocr/mineru25-pro/MinerU2.5-Pro-2605-1.2B-Q4_K_M.gguf",
+          "role_tag": "model_primary",
+          "size_bytes": 397806112,
+          "sha256": "PIN_ON_RELEASE",
+          "urls": [
+            "https://huggingface.co/42ailab/MinerU2.5-Pro-2605-1.2B-GGUF/resolve/main/MinerU2.5-Pro-2605-1.2B-Q4_K_M.gguf",
+            "https://hf-mirror.com/42ailab/MinerU2.5-Pro-2605-1.2B-GGUF/resolve/main/MinerU2.5-Pro-2605-1.2B-Q4_K_M.gguf"
+          ]
+        },
+        {
+          "relative_path": "ocr/mineru25-pro/mmproj-MinerU2.5-Pro-2605-1.2B-f16.gguf",
+          "role_tag": "mmproj",
+          "size_bytes": 1328110304,
+          "sha256": "PIN_ON_RELEASE",
+          "urls": [
+            "https://huggingface.co/42ailab/MinerU2.5-Pro-2605-1.2B-GGUF/resolve/main/mmproj-MinerU2.5-Pro-2605-1.2B-f16.gguf",
+            "https://hf-mirror.com/42ailab/MinerU2.5-Pro-2605-1.2B-GGUF/resolve/main/mmproj-MinerU2.5-Pro-2605-1.2B-f16.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "model_id": "chandra_ocr_2_q4",
+      "display_name": "Chandra OCR 2 (Datalab · 4B · 이미지·도표 설명 & 손글씨 SOTA)",
+      "role": "PdfVisionOcr",
+      "backend": "llama_vlm_chandra",
+      "supported_devices": ["cpu", "vulkan", "cuda"],
+      "is_new": true,
+      "is_builtin": false,
+      "min_available_ram_gb": 6.0,
+      "min_vram_gb_for_gpu": 6.0,
+      "requires_nvme": false,
+      "min_free_disk_gb": 4.5,
+      "requires_avx2": true,
+      "default_ctx": 16384,
+      "extra_args": ["--jinja", "-ctk", "q8_0", "-ctv", "q8_0"],
+      "ple_relative_path": null,
+      "sample_rate": null,
+      "supports_cloning": false,
+      "supports_voice_design": false,
+      "uncensored_verbatim": false,
+      "supported_langs": ["ko", "en", "ja", "zh", "de", "fr", "es", "it", "pt", "ru", "vi", "ar"],
+      "scores": { "speed": 2, "quality": 5, "ram_burden": 3 },
+      "tags": ["이미지·도표 설명", "수식·손글씨 SOTA", "GPU 6GB+ 권장", "90+언어"],
+      "short_guide": "Datalab의 최상급 4B OCR 모델(olmOCR-bench 85.9%)입니다. 복잡한 수식과 병합 표는 물론 삽화·차트·다이어그램의 상세 텍스트 설명까지 자동 생성해 오디오북 낭독에 활용할 수 있습니다.",
+      "demo_audio_url": null,
+      "files": [
+        {
+          "relative_path": "ocr/chandra-ocr-2/chandra-ocr-2.Q4_K_M.gguf",
+          "role_tag": "model_primary",
+          "size_bytes": 3066384992,
+          "sha256": "PIN_ON_RELEASE",
+          "urls": [
+            "https://huggingface.co/prithivMLmods/chandra-ocr-2-GGUF/resolve/main/chandra-ocr-2.Q4_K_M.gguf",
+            "https://hf-mirror.com/prithivMLmods/chandra-ocr-2-GGUF/resolve/main/chandra-ocr-2.Q4_K_M.gguf"
+          ]
+        },
+        {
+          "relative_path": "ocr/chandra-ocr-2/chandra-ocr-2.mmproj-q8_0.gguf",
+          "role_tag": "mmproj",
+          "size_bytes": 366894368,
+          "sha256": "PIN_ON_RELEASE",
+          "urls": [
+            "https://huggingface.co/prithivMLmods/chandra-ocr-2-GGUF/resolve/main/chandra-ocr-2.mmproj-q8_0.gguf",
+            "https://hf-mirror.com/prithivMLmods/chandra-ocr-2-GGUF/resolve/main/chandra-ocr-2.mmproj-q8_0.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "model_id": "granite_docling_258m",
+      "display_name": "Granite-Docling 258M (IBM Docling 계열 · 초경량 CPU · 영문/표)",
+      "role": "PdfVisionOcr",
+      "backend": "llama_vlm_docling",
+      "supported_devices": ["cpu", "vulkan", "cuda"],
+      "is_new": true,
+      "is_builtin": false,
+      "min_available_ram_gb": 1.5,
+      "min_vram_gb_for_gpu": 2.0,
+      "requires_nvme": false,
+      "min_free_disk_gb": 0.6,
+      "requires_avx2": true,
+      "default_ctx": 8192,
+      "extra_args": ["--jinja", "-ctk", "q8_0", "-ctv", "q8_0"],
+      "ple_relative_path": null,
+      "sample_rate": null,
+      "supports_cloning": false,
+      "supports_voice_design": false,
+      "uncensored_verbatim": false,
+      "supported_langs": ["en"],
+      "scores": { "speed": 5, "quality": 3, "ram_burden": 1 },
+      "tags": ["IBM Docling", "368MB 초경량", "영문·재무표", "Apache-2.0"],
+      "short_guide": "IBM Research의 Docling 258M 초경량 비전 모델(Apache-2.0)입니다. 저사양 CPU PC에서도 영문 문서·표·수식을 DocTags로 초고속 복원합니다 (한국어 문서는 Surya 2.5 또는 MinerU 2.5 Pro 권장).",
+      "demo_audio_url": null,
+      "files": [
+        {
+          "relative_path": "ocr/granite-docling-258m/granite-docling-258M-Q8_0.gguf",
+          "role_tag": "model_primary",
+          "size_bytes": 177918144,
+          "sha256": "PIN_ON_RELEASE",
+          "urls": [
+            "https://huggingface.co/ggml-org/granite-docling-258M-GGUF/resolve/main/granite-docling-258M-Q8_0.gguf",
+            "https://hf-mirror.com/ggml-org/granite-docling-258M-GGUF/resolve/main/granite-docling-258M-Q8_0.gguf"
+          ]
+        },
+        {
+          "relative_path": "ocr/granite-docling-258m/mmproj-granite-docling-258M-f16.gguf",
+          "role_tag": "mmproj",
+          "size_bytes": 190031552,
+          "sha256": "PIN_ON_RELEASE",
+          "urls": [
+            "https://huggingface.co/ggml-org/granite-docling-258M-GGUF/resolve/main/mmproj-granite-docling-258M-f16.gguf",
+            "https://hf-mirror.com/ggml-org/granite-docling-258M-GGUF/resolve/main/mmproj-granite-docling-258M-f16.gguf"
           ]
         }
       ]

@@ -90,11 +90,29 @@ fn spell_var_or_greek(sym: &str) -> String {
         r"\alpha" | "α" => "알파".into(),
         r"\beta" | "β" => "베타".into(),
         r"\gamma" | "γ" => "감마".into(),
-        r"\theta" | "θ" => "세타".into(),
-        r"\lambda" | "λ" => "람다".into(),
-        r"\sigma" | "σ" => "시그마".into(),
-        r"\omega" | "ω" => "오메가".into(),
+        r"\delta" | "δ" | r"\Delta" | "Δ" => "델타".into(),
+        r"\epsilon" | r"\varepsilon" | "ε" => "입실론".into(),
+        r"\theta" | "θ" | r"\Theta" | "Θ" => "세타".into(),
+        r"\lambda" | "λ" | r"\Lambda" | "Λ" => "람다".into(),
+        r"\mu" | "μ" => "뮤".into(),
+        r"\rho" | "ρ" => "로".into(),
+        r"\sigma" | "σ" | r"\Sigma" | "Σ" => "시그마".into(),
+        r"\tau" | "τ" => "타우".into(),
+        r"\phi" | r"\varphi" | "φ" | r"\Phi" | "Φ" => "파이".into(),
+        r"\psi" | "ψ" | r"\Psi" | "Ψ" => "프사이".into(),
+        r"\omega" | "ω" | r"\Omega" | "Ω" => "오메가".into(),
         r"\infty" | "∞" => "무한대".into(),
+        r"\partial" | "∂" => "편미분".into(),
+        r"\hbar" | "ℏ" => "에이치바".into(),
+        r"\nabla" | "∇" => "나블라".into(),
+        r"\sum" | "∑" => "시그마".into(),
+        r"\int" | "∫" => "인테그랄".into(),
+        r"\prod" | "∏" => "곱 기호".into(),
+        r"\lim" => "극한".into(),
+        "dx" => "디 엑스".into(),
+        "dy" => "디 와이".into(),
+        "dz" => "디 제트".into(),
+        "dt" => "디 티".into(),
         _ => {
             if sym.len() == 1 {
                 if let Some(ch) = sym.chars().next() {
@@ -123,15 +141,22 @@ pub fn expand_math_compound_token(tok: &str) -> String {
         "tan" | r"\tan" => return "탄젠트".into(),
         "log" | r"\log" => return "로그".into(),
         "ln" | r"\ln" => return "자연로그".into(),
+        "exp" | r"\exp" => return "지수함수".into(),
         "+" => return "더하기".into(),
         "-" => return "빼기".into(),
         "=" => return "는".into(),
-        "*" | r"\times" | "×" => return "곱하기".into(),
+        "<" => return "미만".into(),
+        ">" => return "초과".into(),
+        "*" | r"\times" | "×" | r"\cdot" | "·" => return "곱하기".into(),
         "/" | r"\div" | "÷" => return "나누기".into(),
         r"\pm" | "±" => return "플러스 마이너스".into(),
         r"\le" | r"\leq" | "≤" => return "이하".into(),
         r"\ge" | r"\geq" | "≥" => return "이상".into(),
         r"\ne" | r"\neq" | "≠" => return "같지 않다".into(),
+        r"\approx" | "≈" => return "약".into(),
+        r"\equiv" | "≡" => return "항등".into(),
+        r"\propto" | "∝" => return "비례".into(),
+        r"\to" | r"\rightarrow" | "→" => return "화살표".into(),
         _ => {}
     }
 
@@ -198,13 +223,25 @@ pub fn fix_korean_particle(prefix: &str, particle: &str) -> &'static str {
     }
 }
 
+static RE_DISPLAY_MATH: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?s)\$\$([^$]+)\$\$").unwrap());
 static RE_INLINE_MATH: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"\$([^$]+)\$([은는이가을를과와])?").unwrap());
+static RE_LATEX_TEXT_WRAP: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"\\(?:text|mathrm|mathbf|mathit|operatorname|hat|vec|bar|tilde)\{([^{}]+)\}").unwrap()
+});
+static RE_LATEX_NOISE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"\\(?:left|right|displaystyle|limits|qquad|quad|,|;|!)").unwrap());
+static RE_SUM_INT_BOUNDS: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"\\(sum|int)_(\{[^{}]+\}|[A-Za-z0-9\\]+)\^(\{[^{}]+\}|[A-Za-z0-9\\]+)").unwrap()
+});
 static RE_FRAC: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"\\frac\{([^{}]+)\}\{([^{}]+)\}").unwrap());
 static RE_SQRT: Lazy<Regex> = Lazy::new(|| Regex::new(r"\\sqrt\{([^{}]+)\}").unwrap());
 static RE_POW: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"([A-Za-z0-9\\]+)\^(\{[^{}]+\}|[A-Za-z0-9]+)").unwrap());
+static RE_SUB: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"([A-Za-z0-9\\]+)_(\{[^{}]+\}|[A-Za-z0-9]+)").unwrap());
 
 /// 단일 LaTeX 식을 한국어 구어체로 변환
 pub fn latex_expr_to_korean(expr: &str, verbosity: MathVerbosity) -> String {
@@ -213,7 +250,33 @@ pub fn latex_expr_to_korean(expr: &str, verbosity: MathVerbosity) -> String {
         return "복잡한 수식".into();
     }
 
-    let mut s = trimmed.to_string();
+    let mut s = RE_LATEX_NOISE.replace_all(trimmed, " ").into_owned();
+    while RE_LATEX_TEXT_WRAP.is_match(&s) {
+        s = RE_LATEX_TEXT_WRAP.replace_all(&s, "$1").into_owned();
+    }
+
+    // 0. \sum_{a}^{b}, \int_{a}^{b} -> "시그마/인테그랄 a 부터 b 까지"
+    while let Some(caps) = RE_SUM_INT_BOUNDS.captures(&s) {
+        let full = caps.get(0).unwrap().as_str();
+        let op = match caps.get(1).unwrap().as_str() {
+            "sum" => "시그마",
+            _ => "인테그랄",
+        };
+        let lower_raw = caps
+            .get(2)
+            .unwrap()
+            .as_str()
+            .trim_matches(|c| c == '{' || c == '}');
+        let upper_raw = caps
+            .get(3)
+            .unwrap()
+            .as_str()
+            .trim_matches(|c| c == '{' || c == '}');
+        let lower = latex_expr_to_korean(lower_raw, verbosity);
+        let upper = latex_expr_to_korean(upper_raw, verbosity);
+        let rep = format!("{} {} 부터 {} 까지 ", op, lower, upper);
+        s = s.replacen(full, &rep, 1);
+    }
 
     // 1. \frac{num}{den} -> "{den} 분의, {num}"
     while let Some(caps) = RE_FRAC.captures(&s) {
@@ -244,8 +307,21 @@ pub fn latex_expr_to_korean(expr: &str, verbosity: MathVerbosity) -> String {
         let rep = match exp_raw {
             "2" => format!("{} 제곱", base),
             "3" => format!("{} 세제곱", base),
-            other => format!("{} 의 {} 제곱", base, expand_math_compound_token(other)),
+            other => format!("{} 의 {} 제곱", base, latex_expr_to_korean(other, verbosity)),
         };
+        s = s.replacen(full, &rep, 1);
+    }
+
+    // 3.5 아래첨자 x_1, x_{n}
+    while let Some(caps) = RE_SUB.captures(&s) {
+        let full = caps.get(0).unwrap().as_str();
+        let base = expand_math_compound_token(caps.get(1).unwrap().as_str());
+        let sub_raw = caps
+            .get(2)
+            .unwrap()
+            .as_str()
+            .trim_matches(|c| c == '{' || c == '}');
+        let rep = format!("{} {}", base, latex_expr_to_korean(sub_raw, verbosity));
         s = s.replacen(full, &rep, 1);
     }
 
@@ -253,7 +329,7 @@ pub fn latex_expr_to_korean(expr: &str, verbosity: MathVerbosity) -> String {
     let mut spaced = String::with_capacity(s.len() * 2);
     for ch in s.chars() {
         match ch {
-            '+' | '=' | '*' | '/' | '×' | '÷' => {
+            '+' | '=' | '*' | '/' | '×' | '÷' | '<' | '>' => {
                 spaced.push(' ');
                 spaced.push(ch);
                 spaced.push(' ');
@@ -266,6 +342,7 @@ pub fn latex_expr_to_korean(expr: &str, verbosity: MathVerbosity) -> String {
                 MathVerbosity::Precision => spaced.push_str(" 괄호 닫고 "),
                 _ => spaced.push_str(", "),
             },
+            '{' | '}' => spaced.push(' '),
             _ => spaced.push(ch),
         }
     }
@@ -290,10 +367,18 @@ pub fn latex_expr_to_korean(expr: &str, verbosity: MathVerbosity) -> String {
         .to_string()
 }
 
-/// 본문 내 인라인 수식($...$)을 한국어 구어체로 변환하고 후속 조사까지 자동 교정
+/// 본문 내 블록 수식($$...$$)과 인라인 수식($...$)을 한국어 구어체로 변환하고 후속 조사까지 자동 교정
 pub fn convert_text_math_to_korean(text: &str, verbosity: MathVerbosity) -> String {
-    RE_INLINE_MATH
+    let after_display = RE_DISPLAY_MATH
         .replace_all(text, |caps: &regex::Captures| {
+            let expr = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let collapsed = expr.split_whitespace().collect::<Vec<_>>().join(" ");
+            latex_expr_to_korean(&collapsed, verbosity)
+        })
+        .into_owned();
+
+    RE_INLINE_MATH
+        .replace_all(&after_display, |caps: &regex::Captures| {
             let expr = caps.get(1).map(|m| m.as_str()).unwrap_or("");
             let spoken = latex_expr_to_korean(expr, verbosity);
             if let Some(p) = caps.get(2) {
@@ -345,6 +430,24 @@ mod tests {
             expand_math_compound_token("-3.14"),
             "마이너스 삼 점 일 사"
         );
+    }
+
+    #[test]
+    fn converts_display_math_sums_integrals_subscripts_and_operators() {
+        let display = "공식은 다음과 같다.\n$$\nE = mc^2\n$$\n끝.";
+        let out = convert_text_math_to_korean(display, MathVerbosity::Natural);
+        assert!(out.contains("이 는"), "got: {}", out);
+        assert!(!out.contains("$$"), "got: {}", out);
+
+        let sum_spoken = latex_expr_to_korean(r"\sum_{i=1}^{n} x_i \leq 10", MathVerbosity::Natural);
+        assert!(sum_spoken.contains("시그마"), "got: {}", sum_spoken);
+        assert!(sum_spoken.contains("부터"), "got: {}", sum_spoken);
+        assert!(sum_spoken.contains("엑스 아이"), "got: {}", sum_spoken);
+        assert!(sum_spoken.contains("이하"), "got: {}", sum_spoken);
+
+        let int_spoken = latex_expr_to_korean(r"\int_{0}^{\infty} e^{-x} dx", MathVerbosity::Natural);
+        assert!(int_spoken.contains("인테그랄 영 부터 무한대 까지"), "got: {}", int_spoken);
+        assert!(int_spoken.contains("디 엑스"), "got: {}", int_spoken);
     }
 
     #[test]
