@@ -449,6 +449,25 @@ export interface VideoMuxResult {
   embedded_subtitles: boolean;
 }
 
+export interface BuildCheckpointStatus {
+  total_chunks: number;
+  completed_chunks: number;
+  remaining_chunks: number;
+  total_duration_ms: number;
+  last_tts_model_id: string | null;
+  active_tts_model_id: string | null;
+  model_changed_since_checkpoint: boolean;
+}
+
+export interface BuildPipelineResult {
+  status: "completed" | "paused" | string;
+  completed_chunks: number;
+  total_chunks: number;
+  newly_synthesized: number;
+  resumed_skipped: number;
+  message: string;
+}
+
 export type AppEvent =
   | { kind: "SystemHeartbeat"; available_ram_gb: number; battery_pct: number | null; on_ac: boolean }
   | { kind: "UpdateAvailable"; info: AppUpdateInfo }

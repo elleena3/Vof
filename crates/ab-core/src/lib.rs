@@ -192,4 +192,64 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn chunk_checkpoint_resume_requires_done_status_and_valid_wav() {
+        let tmp = std::env::temp_dir().join(format!("vof_resume_chk_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let good_wav = tmp.join("good.wav");
+        std::fs::write(&good_wav, vec![0u8; 256]).unwrap();
+        let tiny_wav = tmp.join("tiny.wav");
+        std::fs::write(&tiny_wav, vec![0u8; 44]).unwrap();
+
+        let make_chunk = |status: types::ChunkStatus, wav: Option<String>| types::StudioChunkDto {
+            chunk_id: "c1".into(),
+            chapter_idx: 1,
+            seq_idx: 1,
+            lang: "ko".into(),
+            speaker_id: "narrator".into(),
+            speaker_name: "해설자".into(),
+            speaker_color: "#fff".into(),
+            speaker_confidence: 1.0,
+            emotion: types::EmotionTag::Neutral,
+            is_monologue: false,
+            speed_rate: 1.0,
+            pause_after_ms: 300,
+            display_text: "테스트".into(),
+            tts_input_text: "테스트".into(),
+            verify_ref_text: "테스트".into(),
+            status,
+            last_cer: None,
+            last_speaker_sim: None,
+            last_reason: None,
+            wav_path: wav,
+            prev_wav_path: None,
+            actual_duration_ms: Some(1200),
+            sync_start_ms: None,
+            sync_end_ms: None,
+        };
+
+        let good_s = good_wav.to_string_lossy().to_string();
+        assert!(make_chunk(types::ChunkStatus::Passed, Some(good_s.clone())).is_resumable_checkpoint());
+        assert!(make_chunk(types::ChunkStatus::Warning, Some(good_s.clone())).is_resumable_checkpoint());
+        assert!(!make_chunk(types::ChunkStatus::Pending, Some(good_s.clone())).is_resumable_checkpoint());
+        assert!(!make_chunk(types::ChunkStatus::NeedsManualFix, Some(good_s)).is_resumable_checkpoint());
+        assert!(!make_chunk(types::ChunkStatus::Passed, None).is_resumable_checkpoint());
+        assert!(
+            !make_chunk(
+                types::ChunkStatus::Passed,
+                Some(tiny_wav.to_string_lossy().to_string())
+            )
+            .is_resumable_checkpoint()
+        );
+        assert!(
+            !make_chunk(
+                types::ChunkStatus::Passed,
+                Some(tmp.join("missing.wav").to_string_lossy().to_string())
+            )
+            .is_resumable_checkpoint()
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

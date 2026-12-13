@@ -35,6 +35,8 @@ import {
 } from "../components/TtsExpertOptionsPanel";
 import type {
   AnchorGenResult,
+  BuildCheckpointStatus,
+  BuildPipelineResult,
   CachedVoicePreviewEntry,
   EmotionTag,
   ExportMode,
@@ -44,6 +46,7 @@ import type {
   PdfReconvertSummary,
   ProjectDetailsDto,
   ProjectMarkdownDto,
+  ProjectSummary,
   SeamlessJoinOptions,
   StudioChunkDto,
   TtsExpertParams,
@@ -126,6 +129,7 @@ export function WizardPage() {
     setChunks,
     models,
     setModels,
+    setProjects,
     buildProgress,
     setBuildProgress,
     activeStageNotice,
@@ -169,6 +173,9 @@ export function WizardPage() {
   const [pdfDpi, setPdfDpi] = useState<number>(150);
   const [pdfIncludeImg, setPdfIncludeImg] = useState<boolean>(true);
   const [pdfReconverting, setPdfReconverting] = useState<boolean>(false);
+  // Step 4 체크포인트 이어하기 상태
+  const [checkpoint, setCheckpoint] = useState<BuildCheckpointStatus | null>(null);
+  const [pausingBuild, setPausingBuild] = useState<boolean>(false);
   // Step 5 Seamless-Join 마스터링 & 기타 기능(영상에 나레이션 합치기) 상태
   const [seamlessOpts, setSeamlessOpts] = useState<SeamlessJoinOptions>(DEFAULT_SEAMLESS_JOIN);
   const [showSeamlessPanel, setShowSeamlessPanel] = useState<boolean>(false);
@@ -202,6 +209,19 @@ export function WizardPage() {
 
   const activePid = activeProject?.summary.project_id ?? null;
 
+  const reloadCheckpoint = async (pid: string | null = activePid) => {
+    if (!pid || !isTauriEnv()) return;
+    try {
+      const status = await ipc<BuildCheckpointStatus>("get_build_checkpoint_status", {
+        projectId: pid,
+        chapterLimit: null,
+      });
+      setCheckpoint(status);
+    } catch {
+      setCheckpoint(null);
+    }
+  };
+
   useEffect(() => {
     if (!activePid) return;
     ipc<ProjectMarkdownDto>("get_project_source_markdown", { projectId: activePid })
@@ -215,7 +235,14 @@ export function WizardPage() {
       .then(setSeamlessOpts)
       .catch(() => setSeamlessOpts(DEFAULT_SEAMLESS_JOIN));
     setMuxResult(null);
+    void reloadCheckpoint(activePid);
   }, [activePid]);
+
+  useEffect(() => {
+    if (activePid && (wizardStep === 3 || wizardStep === 4)) {
+      void reloadCheckpoint(activePid);
+    }
+  }, [activePid, wizardStep, selectedTtsModelId]);
 
   useEffect(() => {
     if (activeProject?.summary.book_mode === "SubtitleNarration") {
@@ -673,20 +700,57 @@ export function WizardPage() {
     }
   };
 
-  const handleStartBuild = async (chapterLimit: number | null) => {
+  const handleStartBuild = async (chapterLimit: number | null, forceRestart = false) => {
     setWizardStep(4);
-    setBuildProgress({ completed: 0, total: chunks.length || 1, currentId: "", etaSec: 0 });
+    setPausingBuild(false);
+    const initialCompleted = forceRestart ? 0 : checkpoint?.completed_chunks ?? 0;
+    const initialTotal = checkpoint?.total_chunks || chunks.length || 1;
+    setBuildProgress({
+      completed: initialCompleted,
+      total: initialTotal,
+      currentId: "",
+      etaSec: 0,
+    });
     try {
-      const msg = await ipc<string>("start_build_pipeline", { projectId, chapterLimit });
-      await reloadDetails();
-      await reloadChunks();
-      setWizardStep(5);
-      showToast("pass", msg);
+      const res = await ipc<BuildPipelineResult>("start_build_pipeline", {
+        projectId,
+        chapterLimit,
+        forceRestart,
+      });
+      await Promise.all([
+        reloadDetails(),
+        reloadChunks(),
+        reloadCheckpoint(projectId),
+        ipc<ProjectSummary[]>("list_projects")
+          .then(setProjects)
+          .catch(() => {}),
+      ]);
+      if (res.status === "paused") {
+        // 안전 일시정지 시 5단계로 넘어가지 않고 4단계에 머무르며 [이어서 제작하기] 대기
+        setWizardStep(4);
+        showToast("info", res.message);
+      } else {
+        setWizardStep(5);
+        showToast("pass", res.message);
+      }
     } catch (e) {
+      await reloadCheckpoint(projectId);
       showToast("error", String(e));
     } finally {
       setBuildProgress(null);
       setActiveStageNotice(null);
+      setPausingBuild(false);
+    }
+  };
+
+  const handlePauseBuild = async () => {
+    setPausingBuild(true);
+    try {
+      await ipc("pause_build_pipeline");
+      showToast("info", "현재 문장 저장을 마친 뒤 안전하게 일시정지합니다...");
+    } catch (e) {
+      setPausingBuild(false);
+      showToast("error", String(e));
     }
   };
 
@@ -1665,71 +1729,154 @@ export function WizardPage() {
             <div className="flex flex-wrap gap-3">
               <button
                 disabled={installedTtsModels.length === 0}
-                onClick={() => handleStartBuild(1)}
+                onClick={() => handleStartBuild(1, false)}
                 className="px-4 py-2.5 rounded-xl bg-[var(--color-bg-elevated)] border border-[var(--color-border-strong)] text-sm font-bold disabled:opacity-50"
               >
                 1챕터만 먼저 제작해보기
               </button>
               <button
                 disabled={installedTtsModels.length === 0}
-                onClick={() => handleStartBuild(null)}
+                onClick={() => handleStartBuild(null, false)}
                 className="px-5 py-2.5 rounded-xl bg-[var(--color-accent-500)] text-[#121316] text-sm font-extrabold disabled:opacity-50"
               >
-                전체 오디오북 제작 시작 →
+                {checkpoint && checkpoint.completed_chunks > 0 && checkpoint.remaining_chunks > 0
+                  ? `이어서 오디오북 제작 (${checkpoint.completed_chunks}/${checkpoint.total_chunks} 완료) →`
+                  : "전체 오디오북 제작 시작 →"}
               </button>
             </div>
           </div>
         )}
 
-        {wizardStep === 4 && (
-          <div className="max-w-3xl mx-auto space-y-5">
-            <h2 className="text-lg font-bold">4단계: 자동 제작 & AI 자체 검수</h2>
-            <div className="p-5 rounded-2xl bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] space-y-4">
-              {activeStageNotice && (
-                <div className="px-3 py-2 rounded-xl bg-[var(--color-accent-soft)] text-[var(--color-accent-500)] text-xs font-bold">
-                  ⚡ {activeStageNotice}
-                </div>
-              )}
-              <div className="flex items-center justify-between text-sm">
-                <span className="font-semibold">
-                  {buildProgress
-                    ? `진행 중: ${buildProgress.completed} / ${buildProgress.total} 문장 (남은 시간 약 ${buildProgress.etaSec}초)`
-                    : "제작을 시작할 준비가 되었습니다."}
-                </span>
-                <span className="text-xs text-[var(--color-text-secondary)]">
-                  ☀ 절전 방지 · {onAcPower ? "AC 전원" : `배터리 ${batteryPct ?? "?"}% (20% 이하 자동저장)`}
-                </span>
-              </div>
-              <div className="w-full h-3 rounded-full bg-[var(--color-bg-elevated)] overflow-hidden">
-                <div
-                  className="h-full bg-[var(--color-accent-500)] transition-all"
-                  style={{
-                    width: buildProgress
-                      ? `${Math.round((buildProgress.completed / Math.max(1, buildProgress.total)) * 100)}%`
-                      : "0%",
-                  }}
-                />
-              </div>
-              <div className="flex gap-3">
-                {!buildProgress ? (
-                  <button
-                    onClick={() => handleStartBuild(null)}
-                    className="px-5 py-2.5 rounded-xl bg-[var(--color-accent-500)] text-[#121316] font-bold text-sm"
-                  >
-                    ▶ 지금 제작 시작
-                  </button>
-                ) : (
-                  <button
-                    onClick={() => ipc("pause_build_pipeline")}
-                    className="px-4 py-2 rounded-xl bg-[var(--color-status-warn)] text-[#121316] font-bold text-sm flex items-center gap-1"
-                  >
-                    <Pause className="w-4 h-4" /> 안전 일시정지
-                  </button>
+        {wizardStep === 4 && (() => {
+          const shownCompleted = buildProgress
+            ? buildProgress.completed
+            : checkpoint?.completed_chunks ?? 0;
+          const shownTotal = buildProgress
+            ? buildProgress.total
+            : checkpoint?.total_chunks ?? chunks.length;
+          const shownPct =
+            shownTotal > 0 ? Math.min(100, Math.round((shownCompleted / shownTotal) * 100)) : 0;
+          const hasPartialCheckpoint =
+            !buildProgress &&
+            checkpoint != null &&
+            checkpoint.completed_chunks > 0 &&
+            checkpoint.remaining_chunks > 0;
+          const isAllDoneCheckpoint =
+            !buildProgress &&
+            checkpoint != null &&
+            checkpoint.total_chunks > 0 &&
+            checkpoint.remaining_chunks === 0;
+
+          return (
+            <div className="max-w-3xl mx-auto space-y-5">
+              <h2 className="text-lg font-bold">4단계: 자동 제작 & AI 자체 검수</h2>
+              <div className="p-5 rounded-2xl bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] space-y-4">
+                {activeStageNotice && (
+                  <div className="px-3 py-2 rounded-xl bg-[var(--color-accent-soft)] text-[var(--color-accent-500)] text-xs font-bold">
+                    ⚡ {activeStageNotice}
+                  </div>
                 )}
+
+                {hasPartialCheckpoint && (
+                  <div className="p-3 rounded-xl bg-[var(--color-status-pass)]/10 border border-[var(--color-status-pass)]/30 text-xs space-y-1">
+                    <div className="font-bold text-[var(--color-status-pass)]">
+                      💾 저장된 체크포인트 감지됨 ({checkpoint.completed_chunks} / {checkpoint.total_chunks} 문장 완료 · {shownPct}%)
+                    </div>
+                    <p className="text-[var(--color-text-secondary)]">
+                      일시정지·앱 종료·업데이트 이전까지 완성된 문장 WAV는 그대로 보존됩니다. <b>[이어서 제작하기]</b>를 누르면 남은{" "}
+                      <b>{checkpoint.remaining_chunks}개 문장</b>부터 바로 이어서 합성합니다.
+                    </p>
+                  </div>
+                )}
+
+                {!buildProgress && checkpoint?.model_changed_since_checkpoint && (
+                  <div className="p-3 rounded-xl bg-[var(--color-status-warn)]/12 border border-[var(--color-status-warn)]/35 text-xs text-[var(--color-status-warn)]">
+                    ⚠ 이전 체크포인트(<code>{checkpoint.last_tts_model_id}</code>)와 현재 선택된 목소리 모델(
+                    <code>{checkpoint.active_tts_model_id}</code>)이 다릅니다. 전체를 새 목소리로 통일하려면{" "}
+                    <b>[처음부터 다시 제작]</b>을, 남은 문장만 이어가려면 <b>[이어서 제작하기]</b>를 선택하세요.
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+                  <span className="font-semibold">
+                    {buildProgress
+                      ? `진행 중: ${buildProgress.completed} / ${buildProgress.total} 문장 (${shownPct}% · 남은 시간 약 ${buildProgress.etaSec}초)`
+                      : hasPartialCheckpoint
+                      ? `일시정지됨: ${shownCompleted} / ${shownTotal} 문장 완료 (남은 ${checkpoint.remaining_chunks}문장)`
+                      : isAllDoneCheckpoint
+                      ? `모든 ${shownTotal}개 문장 제작이 완료되어 있습니다 (100%)`
+                      : "제작을 시작할 준비가 되었습니다."}
+                  </span>
+                  <span className="text-xs text-[var(--color-text-secondary)]">
+                    ☀ 절전 방지 · {onAcPower ? "AC 전원" : `배터리 ${batteryPct ?? "?"}% (20% 이하 자동저장)`}
+                  </span>
+                </div>
+
+                <div className="w-full h-3 rounded-full bg-[var(--color-bg-elevated)] overflow-hidden">
+                  <div
+                    className="h-full bg-[var(--color-accent-500)] transition-all"
+                    style={{ width: `${shownPct}%` }}
+                  />
+                </div>
+
+                <div className="flex flex-wrap gap-3">
+                  {!buildProgress ? (
+                    <>
+                      {hasPartialCheckpoint ? (
+                        <>
+                          <button
+                            onClick={() => handleStartBuild(null, false)}
+                            className="px-5 py-2.5 rounded-xl bg-[var(--color-accent-500)] hover:bg-[var(--color-accent-600)] text-[#121316] font-extrabold text-sm"
+                          >
+                            ▶ 이어서 제작하기 (남은 {checkpoint.remaining_chunks}문장)
+                          </button>
+                          <button
+                            onClick={() => handleStartBuild(null, true)}
+                            className="px-4 py-2.5 rounded-xl bg-[var(--color-bg-elevated)] hover:bg-[var(--color-border-subtle)] border border-[var(--color-border-strong)] text-xs font-bold flex items-center gap-1.5"
+                            title="기존 완료 문장을 건너뛰지 않고 1번 문장부터 전부 새로 합성합니다"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" /> 처음부터 다시 제작
+                          </button>
+                        </>
+                      ) : isAllDoneCheckpoint ? (
+                        <>
+                          <button
+                            onClick={() => setWizardStep(5)}
+                            className="px-5 py-2.5 rounded-xl bg-[var(--color-accent-500)] hover:bg-[var(--color-accent-600)] text-[#121316] font-extrabold text-sm"
+                          >
+                            5단계 편집 · 저장으로 이동 →
+                          </button>
+                          <button
+                            onClick={() => handleStartBuild(null, true)}
+                            className="px-4 py-2.5 rounded-xl bg-[var(--color-bg-elevated)] hover:bg-[var(--color-border-subtle)] border border-[var(--color-border-strong)] text-xs font-bold flex items-center gap-1.5"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" /> 처음부터 다시 제작
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          onClick={() => handleStartBuild(null, false)}
+                          className="px-5 py-2.5 rounded-xl bg-[var(--color-accent-500)] text-[#121316] font-bold text-sm"
+                        >
+                          ▶ 지금 제작 시작
+                        </button>
+                      )}
+                    </>
+                  ) : (
+                    <button
+                      disabled={pausingBuild}
+                      onClick={handlePauseBuild}
+                      className="px-4 py-2 rounded-xl bg-[var(--color-status-warn)] text-[#121316] font-bold text-sm flex items-center gap-1 disabled:opacity-60"
+                    >
+                      <Pause className="w-4 h-4" />
+                      {pausingBuild ? "현재 문장 저장 후 일시정지 중..." : "안전 일시정지"}
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
-          </div>
-        )}
+          );
+        })()}
 
         {wizardStep === 5 && (
           <div className="grid grid-cols-12 gap-4 h-full min-h-0">

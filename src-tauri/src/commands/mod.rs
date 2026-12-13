@@ -3340,9 +3340,125 @@ pub async fn undo_last_character_merge(
     undo_last_character_merge_tx(&mut conn).map_err(err_str)
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct BuildCheckpointStatus {
+    pub total_chunks: usize,
+    pub completed_chunks: usize,
+    pub remaining_chunks: usize,
+    pub total_duration_ms: i64,
+    pub last_tts_model_id: Option<String>,
+    pub active_tts_model_id: Option<String>,
+    pub model_changed_since_checkpoint: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BuildPipelineResult {
+    /// "completed" | "paused"
+    pub status: String,
+    pub completed_chunks: usize,
+    pub total_chunks: usize,
+    pub newly_synthesized: usize,
+    pub resumed_skipped: usize,
+    pub message: String,
+}
+
+async fn persist_project_build_progress(
+    state: &AppState,
+    project_id: &str,
+    current_step: i32,
+    completed: usize,
+    total: usize,
+    total_dur_ms: i64,
+    finished: bool,
+) {
+    let ratio = if finished {
+        1.0f64
+    } else if total == 0 {
+        0.0f64
+    } else {
+        (completed as f64 / total as f64).clamp(0.0, 0.999)
+    };
+    let conn = state.global_db.conn.lock().await;
+    let _ = conn.execute(
+        "UPDATE projects_index
+         SET current_step = ?1, progress_ratio = ?2, total_duration_ms = ?3, updated_at = ?4
+         WHERE project_id = ?5",
+        params![
+            current_step,
+            ratio,
+            total_dur_ms,
+            Utc::now().to_rfc3339(),
+            project_id
+        ],
+    );
+}
+
+/// 4단계 제작 체크포인트 현황 조회 (일시정지·앱 재시작·업데이트 후 실제 완료/잔여 문장 수 정확히 복원)
+#[tauri::command]
+pub async fn get_build_checkpoint_status(
+    state: State<'_, AppState>,
+    project_id: String,
+    chapter_limit: Option<i32>,
+) -> Result<BuildCheckpointStatus, String> {
+    let workspace_dir = state.current_data_root().join("workspaces").join(&project_id);
+    let db_path = workspace_dir.join("project.sqlite");
+    let pdb = DbHandle::open_project(&db_path).map_err(err_str)?;
+
+    let (all_chunks, last_tts_model_id) = {
+        let conn = pdb.conn.lock().await;
+        let chapters = list_chapters(&conn).map_err(err_str)?;
+        let included: Vec<ChapterDto> = chapters
+            .into_iter()
+            .filter(|c| c.is_included && chapter_limit.map_or(true, |lim| c.chapter_idx <= lim))
+            .collect();
+        let mut chunks = Vec::new();
+        for ch in &included {
+            let mut cs = get_chapter_chunks(&conn, ch.chapter_idx, false).map_err(err_str)?;
+            chunks.append(&mut cs);
+        }
+        let last_model = get_project_meta(&conn, "last_build_tts_model_id")
+            .ok()
+            .flatten()
+            .and_then(|j| serde_json::from_str::<String>(&j).ok())
+            .filter(|s| !s.trim().is_empty());
+        (chunks, last_model)
+    };
+
+    let active_tts_model_id = state
+        .resolve_installed_model_for_role(ModelRole::TtsMain)
+        .await
+        .map(|s| s.model_id);
+
+    let total_chunks = all_chunks.len();
+    let mut completed_chunks = 0usize;
+    let mut total_duration_ms = 0i64;
+    for c in &all_chunks {
+        if c.is_resumable_checkpoint() {
+            completed_chunks += 1;
+            total_duration_ms += c.actual_duration_ms.unwrap_or(0);
+        }
+    }
+    let remaining_chunks = total_chunks.saturating_sub(completed_chunks);
+    let model_changed_since_checkpoint = completed_chunks > 0
+        && last_tts_model_id.is_some()
+        && active_tts_model_id.is_some()
+        && last_tts_model_id != active_tts_model_id;
+
+    Ok(BuildCheckpointStatus {
+        total_chunks,
+        completed_chunks,
+        remaining_chunks,
+        total_duration_ms,
+        last_tts_model_id,
+        active_tts_model_id,
+        model_changed_since_checkpoint,
+    })
+}
+
 /// Phase 2 실엔진 파이프라인:
-/// - 설치된 TTS(Supertonic 3 / Qwen3-TTS / Kokoro) + GPU→CPU 자동 폴백 + 미설치 시 내장 보이스 폴백
-/// - 설치된 ASR(Cohere Transcribe 2 Nano/2B) + WeSpeaker 256D 음색 감시 + 3단계 자동 에스컬레이션 재합성
+/// - 안전 일시정지·앱 재시작·업데이트 후에도 완료된 문장 WAV 체크포인트를 자동 건너뛰고 미완료 문장부터 이어서 합성
+/// - 설치된 TTS(Supertonic 3 / Qwen3-TTS / CosyVoice 3 / VoxCPM2 / Chatterbox / OmniVoice / Kokoro) + GPU→CPU 자동 폴백
+/// - 설치된 ASR(Cohere Transcribe 2 / Qwen3-ASR) + WeSpeaker 256D 음색 감시 + 3단계 자동 에스컬레이션 재합성
 /// - StrictExclusive 저사양 PC에서는 Stage A(TTS) 종료 후 RAM을 회수하고 Stage B(ASR/WeSpeaker) 실행
 #[tauri::command]
 pub async fn start_build_pipeline(
@@ -3350,7 +3466,8 @@ pub async fn start_build_pipeline(
     state: State<'_, AppState>,
     project_id: String,
     chapter_limit: Option<i32>,
-) -> Result<String, String> {
+    force_restart: Option<bool>,
+) -> Result<BuildPipelineResult, String> {
     if state.is_busy() {
         return Err("이미 다른 제작 작업이 진행 중입니다.".into());
     }
@@ -3426,6 +3543,55 @@ pub async fn start_build_pipeline(
         project_effective_lang(&conn)
     };
 
+    // 체크포인트 이어하기 판별 (force_restart=true가 아니면 이미 유효한 WAV가 완료된 문장은 자동 건너뜀)
+    let do_force_restart = force_restart.unwrap_or(false);
+    let total = all_chunks.len();
+    let mut resumed_skipped = 0usize;
+    let mut resumed_dur_ms = 0i64;
+    let mut pending_chunks: Vec<StudioChunkDto> = Vec::new();
+    let mut resumed_unverified_paths: Vec<(StudioChunkDto, PathBuf)> = Vec::new();
+
+    for ch in &all_chunks {
+        if !do_force_restart && ch.is_resumable_checkpoint() {
+            resumed_skipped += 1;
+            resumed_dur_ms += ch.actual_duration_ms.unwrap_or(0);
+            if ch.last_cer.is_none() {
+                if let Some(ref wp) = ch.wav_path {
+                    resumed_unverified_paths.push((ch.clone(), PathBuf::from(wp)));
+                }
+            }
+        } else {
+            pending_chunks.push(ch.clone());
+        }
+    }
+
+    // 모든 문장이 이미 완료된 경우 TTS 서버 기동 없이 즉시 5단계 완료 상태로 전환
+    if pending_chunks.is_empty() && total > 0 {
+        persist_project_build_progress(&state, &project_id, 5, total, total, resumed_dur_ms, true)
+            .await;
+        let _ = app.emit(
+            "voxforge-event",
+            AppEvent::ChunkProgress {
+                completed: total,
+                total,
+                current_chunk_id: "checkpoint_complete".into(),
+                eta_sec: 0,
+            },
+        );
+        state.set_busy(false);
+        return Ok(BuildPipelineResult {
+            status: "completed".into(),
+            completed_chunks: total,
+            total_chunks: total,
+            newly_synthesized: 0,
+            resumed_skipped,
+            message: format!(
+                "이미 모든 {}개 문장이 완성되어 있습니다 (체크포인트 100% 복원)",
+                total
+            ),
+        });
+    }
+
     let profile = state.system_profile.read().unwrap().clone();
     let threads = state.effective_threads();
     let try_gpu = state.should_try_gpu();
@@ -3441,6 +3607,14 @@ pub async fn start_build_pipeline(
     };
     let asr_spec = state.resolve_installed_model_for_role(ModelRole::AsrVerifier).await;
     let ws_spec = state.resolve_installed_model_for_role(ModelRole::SpeakerGuard).await;
+
+    // 이번 빌드에 사용된 TTS 모델 ID를 체크포인트 메타에 기록 (향후 모델 변경 감지용)
+    {
+        let conn = pdb.conn.lock().await;
+        if let Ok(json) = serde_json::to_string(&tts_spec.model_id) {
+            let _ = set_project_meta(&conn, "last_build_tts_model_id", &json);
+        }
+    }
 
     let cpu_bin = match crisp_cpu.clone() {
         Some(bin) => bin,
@@ -3584,26 +3758,54 @@ pub async fn start_build_pipeline(
         }
     }
 
-    let total = all_chunks.len();
-    let mut completed = 0usize;
-    let mut total_dur_ms = 0i64;
+    let mut completed = resumed_skipped;
+    let mut newly_completed = 0usize;
+    let mut total_dur_ms = resumed_dur_ms;
+    let pending_total = pending_chunks.len();
     let start_t = std::time::Instant::now();
     let mut synthesized_paths: Vec<(StudioChunkDto, PathBuf)> = Vec::new();
 
-    for chunk in &all_chunks {
+    // 이어하기 시작 즉시 UI 진행률 바를 기존 체크포인트 위치로 복원
+    let _ = app.emit(
+        "voxforge-event",
+        AppEvent::ChunkProgress {
+            completed,
+            total,
+            current_chunk_id: if resumed_skipped > 0 {
+                "resuming_checkpoint".into()
+            } else {
+                String::new()
+            },
+            eta_sec: 0,
+        },
+    );
+
+    for chunk in &pending_chunks {
         if cancel.is_cancelled() {
+            persist_project_build_progress(&state, &project_id, 4, completed, total, total_dur_ms, false).await;
             state.set_busy(false);
-            return Ok("일시정지 및 체크포인트 저장 완료".into());
+            return Ok(BuildPipelineResult {
+                status: "paused".into(),
+                completed_chunks: completed,
+                total_chunks: total,
+                newly_synthesized: newly_completed,
+                resumed_skipped,
+                message: format!(
+                    "안전 일시정지 및 체크포인트 저장 완료 ({} / {} 문장 완료 — 다시 시작하면 이어서 제작합니다)",
+                    completed, total
+                ),
+            });
         }
 
         let pwr = query_power_status();
         if should_pause_for_battery(pwr, 20) {
             let pct = pwr.battery_percent.unwrap_or(20);
+            persist_project_build_progress(&state, &project_id, 4, completed, total, total_dur_ms, false).await;
             let _ = app.emit("voxforge-event", AppEvent::BatteryAutoPaused { battery_pct: pct });
             state.set_busy(false);
             return Err(format!(
-                "ERR_BATTERY_LOW_PAUSED: 배터리 {}% 도달로 안전 저장 후 일시정지했습니다.",
-                pct
+                "ERR_BATTERY_LOW_PAUSED: 배터리 {}% 도달로 안전 저장 후 일시정지했습니다 ({} / {} 문장 완료).",
+                pct, completed, total
             ));
         }
 
@@ -3734,7 +3936,17 @@ pub async fn start_build_pipeline(
                 Err(e) => {
                     tracing::warn!("문장 {} 합성 실패 (시도 {}): {}", chunk.chunk_id, attempt, e);
                     if attempt + 1 == max_attempts {
-                        if completed == 0 {
+                        if newly_completed == 0 {
+                            persist_project_build_progress(
+                                &state,
+                                &project_id,
+                                4,
+                                completed,
+                                total,
+                                total_dur_ms,
+                                false,
+                            )
+                            .await;
                             state.set_busy(false);
                             return Err(format!(
                                 "로컬 목소리 AI({}) 합성에 실패했습니다: {}",
@@ -3900,9 +4112,11 @@ pub async fn start_build_pipeline(
         }
 
         completed += 1;
+        newly_completed += 1;
         let elapsed = start_t.elapsed().as_secs_f64();
-        let eta = if completed > 0 {
-            ((elapsed / completed as f64) * (total.saturating_sub(completed) as f64)).round() as u64
+        let remaining_now = pending_total.saturating_sub(newly_completed);
+        let eta = if newly_completed > 0 {
+            ((elapsed / newly_completed as f64) * (remaining_now as f64)).round() as u64
         } else {
             0
         };
@@ -3925,6 +4139,30 @@ pub async fn start_build_pipeline(
                 reason: best_reason,
             },
         );
+
+        // 5문장마다 대시보드 진행률 체크포인트 저장 (갑작스런 종료·전원 차단 대비)
+        if newly_completed % 5 == 0 {
+            persist_project_build_progress(&state, &project_id, 4, completed, total, total_dur_ms, false)
+                .await;
+        }
+
+        // 방금 문장 저장 직후 일시정지 요청이 들어왔다면 다음 문장/Stage B로 넘어가지 않고 즉시 안전 저장 종료
+        if cancel.is_cancelled() && completed < total {
+            persist_project_build_progress(&state, &project_id, 4, completed, total, total_dur_ms, false)
+                .await;
+            state.set_busy(false);
+            return Ok(BuildPipelineResult {
+                status: "paused".into(),
+                completed_chunks: completed,
+                total_chunks: total,
+                newly_synthesized: newly_completed,
+                resumed_skipped,
+                message: format!(
+                    "안전 일시정지 및 체크포인트 저장 완료 ({} / {} 문장 완료 — 다시 시작하면 이어서 제작합니다)",
+                    completed, total
+                ),
+            });
+        }
     }
 
     // StrictExclusive 모드 Stage B: TTS 서버를 내려 RAM 회수 후 CrispASR + WeSpeaker 일괄 검증
@@ -3969,7 +4207,9 @@ pub async fn start_build_pipeline(
         }
 
         if stage_b_asr.is_some() || wespeaker.is_some() {
-            for (chunk, wav_path) in &synthesized_paths {
+            let mut verify_targets = resumed_unverified_paths;
+            verify_targets.extend(synthesized_paths);
+            for (chunk, wav_path) in &verify_targets {
                 if cancel.is_cancelled() {
                     break;
                 }
@@ -4068,21 +4308,41 @@ pub async fn start_build_pipeline(
         }
     }
 
-    {
-        let conn = state.global_db.conn.lock().await;
-        let _ = conn.execute(
-            "UPDATE projects_index
-             SET current_step = 5, progress_ratio = 1.0, total_duration_ms = ?1, updated_at = ?2
-             WHERE project_id = ?3",
-            params![total_dur_ms, Utc::now().to_rfc3339(), project_id],
-        );
+    if cancel.is_cancelled() && completed < total {
+        persist_project_build_progress(&state, &project_id, 4, completed, total, total_dur_ms, false)
+            .await;
+        state.set_busy(false);
+        return Ok(BuildPipelineResult {
+            status: "paused".into(),
+            completed_chunks: completed,
+            total_chunks: total,
+            newly_synthesized: newly_completed,
+            resumed_skipped,
+            message: format!(
+                "안전 일시정지 및 체크포인트 저장 완료 ({} / {} 문장 완료)",
+                completed, total
+            ),
+        });
     }
 
+    persist_project_build_progress(&state, &project_id, 5, completed, total, total_dur_ms, true).await;
     state.set_busy(false);
-    Ok(format!(
-        "총 {}개 문장 제작 완료 ({})",
-        completed, tts_engine_label
-    ))
+    let summary_msg = if resumed_skipped > 0 {
+        format!(
+            "총 {}개 문장 제작 완료 (기존 체크포인트 {}개 이어받기 + 신규 {}개 합성 · {})",
+            completed, resumed_skipped, newly_completed, tts_engine_label
+        )
+    } else {
+        format!("총 {}개 문장 제작 완료 ({})", completed, tts_engine_label)
+    };
+    Ok(BuildPipelineResult {
+        status: "completed".into(),
+        completed_chunks: completed,
+        total_chunks: total,
+        newly_synthesized: newly_completed,
+        resumed_skipped,
+        message: summary_msg,
+    })
 }
 
 fn compute_speaker_sims(

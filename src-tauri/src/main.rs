@@ -117,6 +117,7 @@ fn main() {
             commands::get_chapter_chunks_cmd,
             commands::merge_characters,
             commands::undo_last_character_merge,
+            commands::get_build_checkpoint_status,
             commands::start_build_pipeline,
             commands::pause_build_pipeline,
             commands::approve_chunk,

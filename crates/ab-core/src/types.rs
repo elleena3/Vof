@@ -465,6 +465,29 @@ pub struct StudioChunkDto {
     pub sync_end_ms: Option<i64>,
 }
 
+impl StudioChunkDto {
+    /// 안전 일시정지·앱 재시작·업데이트 후 체크포인트 이어하기 가능 여부:
+    /// 완료 상태(Passed/Warning/Synthesized)이고 실제 유효한 WAV(>44B 헤더)가 디스크에 존재해야 함.
+    pub fn is_resumable_checkpoint(&self) -> bool {
+        let status_ok = matches!(
+            self.status,
+            ChunkStatus::Passed | ChunkStatus::Warning | ChunkStatus::Synthesized
+        );
+        if !status_ok {
+            return false;
+        }
+        let Some(ref p) = self.wav_path else {
+            return false;
+        };
+        if p.trim().is_empty() {
+            return false;
+        }
+        std::fs::metadata(p)
+            .map(|m| m.is_file() && m.len() > 44)
+            .unwrap_or(false)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GlobalVoiceDto {
     pub voice_id: String,
