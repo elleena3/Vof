@@ -333,8 +333,8 @@ export function WizardPage() {
       const msg = await ipc<string>("start_build_pipeline", { projectId, chapterLimit });
       await reloadDetails();
       await reloadChunks();
-      showToast("pass", msg);
       setWizardStep(5);
+      showToast("pass", msg);
     } catch (e) {
       showToast("error", String(e));
     } finally {

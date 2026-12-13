@@ -116,8 +116,9 @@ export const useAppStore = create<AppStore>((set) => ({
   pendingPdfComparePath: null,
   toast: null,
 
-  setTab: (tab) => set({ tab }),
-  setWizardStep: (wizardStep) => set({ wizardStep }),
+  setTab: (tab) => set((s) => (s.tab === tab ? {} : { tab, toast: null })),
+  setWizardStep: (wizardStep) =>
+    set((s) => (s.wizardStep === wizardStep ? {} : { wizardStep, toast: null })),
   toggleTheme: () =>
     set((s) => {
       const next = s.theme === "dark" ? "light" : "dark";

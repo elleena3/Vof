@@ -162,9 +162,12 @@ export function App() {
         .catch(() => {});
     })();
 
-    // 한글 IME 조합 중 단축키 오작동 방지 가드
+    // 한글 IME 조합 중 단축키 오작동 방지 가드 + Esc로 알림 닫기
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Escape") {
+        useAppStore.getState().clearToast();
+      }
     };
     window.addEventListener("keydown", onKeyDown);
 
@@ -190,7 +193,7 @@ export function App() {
   useEffect(() => {
     if (!toast) return;
     if (toast.kind === "error") return;
-    const ms = toast.kind === "warn" ? 10000 : 5500;
+    const ms = toast.kind === "warn" ? 8000 : 4500;
     const timer = window.setTimeout(() => clearToast(), ms);
     return () => window.clearTimeout(timer);
   }, [toast, clearToast]);
