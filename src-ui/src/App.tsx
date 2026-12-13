@@ -187,43 +187,79 @@ export function App() {
     showToast,
   ]);
 
+  useEffect(() => {
+    if (!toast) return;
+    if (toast.kind === "error") return;
+    const ms = toast.kind === "warn" ? 10000 : 5500;
+    const timer = window.setTimeout(() => clearToast(), ms);
+    return () => window.clearTimeout(timer);
+  }, [toast, clearToast]);
+
   return (
     <div className="h-screen w-screen flex flex-col overflow-hidden bg-[var(--color-bg-canvas)] text-[var(--color-text-primary)]">
       <TitleBar />
       <div className="flex flex-1 min-h-0 overflow-hidden">
         <SidebarRail />
-        <main className="flex-1 min-w-0 overflow-y-auto relative">
+        <div className="flex-1 min-w-0 flex flex-col min-h-0 overflow-hidden">
           {toast && (
-            <div
-              className={`sticky top-3 mx-6 z-20 px-4 py-2.5 rounded-xl text-xs font-semibold border shadow-lg flex items-center justify-between gap-3 ${
-                toast.kind === "error"
-                  ? "bg-[var(--color-status-fail)]/15 border-[var(--color-status-fail)]/50 text-[var(--color-status-fail)]"
-                  : toast.kind === "warn"
-                  ? "bg-[var(--color-status-warn)]/15 border-[var(--color-status-warn)]/50 text-[var(--color-status-warn)]"
-                  : toast.kind === "pass"
-                  ? "bg-[var(--color-status-pass)]/15 border-[var(--color-status-pass)]/50 text-[var(--color-status-pass)]"
-                  : "bg-[var(--color-status-info)]/15 border-[var(--color-status-info)]/50 text-[var(--color-status-info)]"
-              }`}
-            >
-              <span>{toast.message}</span>
-              <button
-                onClick={clearToast}
-                className="p-0.5 rounded hover:bg-black/15 shrink-0"
-                title="알림 닫기"
+            <div className="shrink-0 px-5 py-2 bg-[var(--color-bg-canvas)] border-b border-[var(--color-border-subtle)]">
+              <div
+                role="status"
+                className={`px-3.5 py-2.5 rounded-xl text-xs font-semibold border border-l-4 shadow-md flex items-start justify-between gap-3 bg-[var(--color-bg-elevated)] text-[var(--color-text-primary)] ${
+                  toast.kind === "error"
+                    ? "border-[var(--color-status-fail)]/40 border-l-[var(--color-status-fail)]"
+                    : toast.kind === "warn"
+                    ? "border-[var(--color-status-warn)]/40 border-l-[var(--color-status-warn)]"
+                    : toast.kind === "pass"
+                    ? "border-[var(--color-status-pass)]/40 border-l-[var(--color-status-pass)]"
+                    : "border-[var(--color-status-info)]/40 border-l-[var(--color-status-info)]"
+                }`}
               >
-                <X className="w-3.5 h-3.5" />
-              </button>
+                <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                  <span
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 mt-0.5 ${
+                      toast.kind === "error"
+                        ? "bg-[var(--color-status-fail)] text-white"
+                        : toast.kind === "warn"
+                        ? "bg-[var(--color-status-warn)] text-[#121316]"
+                        : toast.kind === "pass"
+                        ? "bg-[var(--color-status-pass)] text-[#121316]"
+                        : "bg-[var(--color-status-info)] text-[#121316]"
+                    }`}
+                  >
+                    {toast.kind === "error"
+                      ? "오류"
+                      : toast.kind === "warn"
+                      ? "주의"
+                      : toast.kind === "pass"
+                      ? "완료"
+                      : "안내"}
+                  </span>
+                  <span className="min-w-0 flex-1 break-words whitespace-pre-line leading-relaxed">
+                    {toast.message}
+                  </span>
+                </div>
+                <button
+                  onClick={clearToast}
+                  className="px-2 py-1 rounded-lg bg-[var(--color-bg-surface)] hover:bg-[var(--color-border-subtle)] border border-[var(--color-border-subtle)] text-[11px] font-semibold flex items-center gap-1 shrink-0"
+                  title="알림 닫기"
+                >
+                  <X className="w-3.5 h-3.5" /> 닫기
+                </button>
+              </div>
             </div>
           )}
 
-          {tab === "dashboard" && <DashboardPage />}
-          {tab === "wizard" && <WizardPage />}
-          {tab === "models" && <ModelHubPage />}
-          {tab === "bench" && <BenchLabPage />}
-          {tab === "voices" && <VoiceLibraryPage />}
-          {tab === "doctor" && <DoctorPage />}
-          {tab === "settings" && <SettingsPage />}
-        </main>
+          <main className="flex-1 min-w-0 min-h-0 overflow-y-auto relative">
+            {tab === "dashboard" && <DashboardPage />}
+            {tab === "wizard" && <WizardPage />}
+            {tab === "models" && <ModelHubPage />}
+            {tab === "bench" && <BenchLabPage />}
+            {tab === "voices" && <VoiceLibraryPage />}
+            {tab === "doctor" && <DoctorPage />}
+            {tab === "settings" && <SettingsPage />}
+          </main>
+        </div>
       </div>
       <MiniPlayer />
     </div>

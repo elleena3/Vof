@@ -847,6 +847,8 @@ export function WizardPage() {
                     return (
                       <div
                         key={c.chunk_id}
+                        data-index={vRow.index}
+                        ref={rowVirtualizer.measureElement}
                         style={{
                           position: "absolute",
                           top: 0,
