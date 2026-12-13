@@ -24,6 +24,11 @@ import {
 import { useAppStore } from "../stores/appStore";
 import { ipc, isTauriEnv } from "../lib/tauri";
 import { DEFAULT_VOICE_SAMPLE_BY_LANG } from "../lib/voiceSamples";
+import {
+  OmniVoiceAttrPicker,
+  TtsExpertOptionsPanel,
+  isExpertParamsDefault,
+} from "../components/TtsExpertOptionsPanel";
 import type {
   CachedVoicePreviewEntry,
   EngineAutoInstallReport,
@@ -31,6 +36,8 @@ import type {
   GlobalVoiceDto,
   ModelCatalogItem,
   ModelRole,
+  TtsExpertParams,
+  TtsModelProfile,
   VoicePresetOption,
   VoicePreviewResult,
 } from "../types/ipc";
@@ -90,8 +97,11 @@ export function ModelHubPage() {
   const [showAllPacks, setShowAllPacks] = useState(false);
   const [autoBusy, setAutoBusy] = useState(false);
 
-  // 목소리 모델 테스트 스튜디오 상태 (디스크 영구 캐시 + 워밍업 서버 연동)
+  // 목소리 모델 테스트 스튜디오 상태 (디스크 영구 캐시 + 워밍업 서버 + 모델별 전문가 옵션)
   const [testModel, setTestModel] = useState<ModelCatalogItem | null>(null);
+  const [testProfile, setTestProfile] = useState<TtsModelProfile | null>(null);
+  const [testExpertParams, setTestExpertParams] = useState<TtsExpertParams>({});
+  const [savingExpert, setSavingExpert] = useState<boolean>(false);
   const [testPresets, setTestPresets] = useState<VoicePresetOption[]>([]);
   const [testPresetId, setTestPresetId] = useState<string>("");
   const [testLang, setTestLang] = useState<string>("ko");
@@ -167,14 +177,18 @@ export function ModelHubPage() {
     refWav: string
   ): CachedVoicePreviewEntry | undefined => {
     if (!model) return undefined;
+    if (!isExpertParamsDefault(testExpertParams, testProfile)) return undefined;
     const normLang = lang.trim().toLowerCase();
     const normText = text.trim();
     const normSpeed = Math.round(speed * 100);
-    const isVoiceDesign = model.supports_voice_design;
+    const isVoiceDesign = model.backend === "crispasr_qwen3_voicedesign";
+    const isOmniVoice = model.backend === "crispasr_omnivoice";
     const isCustomVoice = model.backend === "crispasr_qwen3_customvoice";
+    const isCosyVoice3 = model.backend.includes("cosyvoice3");
     const isPresetOnly =
       model.backend === "crispasr_supertonic" || model.backend === "crispasr_kokoro";
-    const isCloneBase = model.supports_cloning;
+    const isCloneBase = model.backend === "crispasr_qwen3_tts";
+    const isSeeded = model.backend === "crispasr_voxcpm2" || model.backend === "crispasr_chatterbox";
     const refBaseName = refWav ? refWav.split(/[\\/]/).pop() ?? null : null;
 
     return cachedPreviews.find((e) => {
@@ -191,11 +205,25 @@ export function ModelHubPage() {
           (e.voice_prompt ?? "").trim() === prompt.trim()
         );
       }
+      if (isCosyVoice3) {
+        if (refBaseName) return (e.ref_wav_name ?? null) === refBaseName;
+        return !e.ref_wav_name && (e.preset_slot ?? "").toLowerCase() === presetId.toLowerCase();
+      }
       if (isVoiceDesign) {
         return (e.voice_prompt ?? "").trim() === prompt.trim() && e.seed === seed;
       }
+      if (isOmniVoice) {
+        return (
+          (e.voice_prompt ?? "").trim() === prompt.trim() &&
+          e.seed === seed &&
+          (e.ref_wav_name ?? null) === refBaseName
+        );
+      }
       if (isCloneBase) {
         return (e.ref_wav_name ?? null) === refBaseName;
+      }
+      if (isSeeded) {
+        return e.seed === seed && (e.ref_wav_name ?? null) === refBaseName;
       }
       return true;
     });
@@ -208,22 +236,69 @@ export function ModelHubPage() {
     setTestLang(defaultLang);
     setTestText(DEFAULT_VOICE_SAMPLE_BY_LANG[defaultLang] ?? DEFAULT_VOICE_SAMPLE_BY_LANG.ko);
     setTestSpeed(1.0);
-    // VoiceDesign은 기본 분위기 묘사 제공, CustomVoice는 선택 사항이므로 비워 순수 성우 음색 + 3단계 캐시 공유
-    setTestPrompt(m.supports_voice_design ? VOICE_DESIGN_CHIPS[0].prompt : "");
+    setTestSeed(42);
     setTestRefWav("");
     setTestRefText("");
     try {
-      const [presets] = await Promise.all([
-        ipc<VoicePresetOption[]>("get_tts_model_voice_presets", {
-          modelId: m.model_id,
-        }),
+      const [prof, savedExpert] = await Promise.all([
+        ipc<TtsModelProfile>("get_tts_model_profile", { modelId: m.model_id }),
+        ipc<TtsExpertParams>("get_tts_model_expert_params", { modelId: m.model_id }),
         reloadModelCache(m.model_id),
       ]);
-      setTestPresets(presets);
-      setTestPresetId(presets[0]?.id ?? "");
+      setTestProfile(prof);
+      setTestExpertParams(savedExpert);
+      setTestPresets(prof.presets);
+      setTestPresetId(prof.presets[0]?.id ?? "");
+      if (prof.omnivoice_vocab) {
+        setTestPrompt("female, young adult, moderate pitch");
+      } else if (m.backend === "crispasr_qwen3_voicedesign") {
+        setTestPrompt(VOICE_DESIGN_CHIPS[0].prompt);
+      } else {
+        setTestPrompt("");
+      }
     } catch {
+      setTestProfile(null);
+      setTestExpertParams({});
       setTestPresets([]);
       setTestPresetId("");
+      setTestPrompt(m.supports_voice_design ? VOICE_DESIGN_CHIPS[0].prompt : "");
+    }
+  };
+
+  const handleSaveTestExpertParams = async () => {
+    if (!testModel) return;
+    setSavingExpert(true);
+    try {
+      const saved = await ipc<TtsExpertParams>("set_tts_model_expert_params", {
+        modelId: testModel.model_id,
+        params: testExpertParams,
+      });
+      setTestExpertParams(saved);
+      showToast(
+        "pass",
+        `'${testModel.display_name}' 전문가 옵션을 저장했습니다. 3·4단계 오디오북 제작에도 자동 적용됩니다.`
+      );
+    } catch (e) {
+      showToast("error", String(e));
+    } finally {
+      setSavingExpert(false);
+    }
+  };
+
+  const handleResetTestExpertParams = async () => {
+    if (!testModel) return;
+    setSavingExpert(true);
+    try {
+      const reset = await ipc<TtsExpertParams>("set_tts_model_expert_params", {
+        modelId: testModel.model_id,
+        params: null,
+      });
+      setTestExpertParams(reset);
+      showToast("info", `'${testModel.display_name}' 옵션을 오디오북 최적 기본값으로 복원했습니다.`);
+    } catch (e) {
+      showToast("error", String(e));
+    } finally {
+      setSavingExpert(false);
     }
   };
 
@@ -289,6 +364,7 @@ export function ModelHubPage() {
         seed: usedSeed,
         speedRate: testSpeed,
         forceRegenerate,
+        expertParams: testExpertParams,
       });
       setTestResult(res);
       setNowPlaying({
@@ -776,17 +852,48 @@ export function ModelHubPage() {
               </div>
             )}
 
-            {/* 2) VoiceDesign / CustomVoice 스타일 묘사 입력 + 빠른 프리셋 칩 */}
-            {(testModel.supports_voice_design ||
-              testModel.backend === "crispasr_qwen3_customvoice") && (
+            {/* 2) OmniVoice 구조화 속성 조합기 (48개 공식 허용 어휘 — HTTP 400 원천 차단) */}
+            {testProfile?.omnivoice_vocab && (
+              <div className="space-y-2 p-3 rounded-xl bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)]">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-[var(--color-text-primary)]">
+                    OmniVoice 600+ 언어 음성 디자인 · 아래 속성 조합 또는 참조 WAV 복제 지원
+                  </span>
+                  <button
+                    type="button"
+                    disabled={testBusy}
+                    onClick={() => {
+                      const nextSeed = Math.floor(Math.random() * 90000) + 1000;
+                      setTestSeed(nextSeed);
+                      handleRunVoicePreview(undefined, nextSeed, false);
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-[var(--color-bg-surface)] hover:bg-[var(--color-border-subtle)] text-[11px] font-bold flex items-center gap-1"
+                  >
+                    <Dices className="w-3.5 h-3.5 text-[var(--color-accent-500)]" />
+                    다른 음색 시드로 새로 뽑기 (#{testSeed})
+                  </button>
+                </div>
+                <OmniVoiceAttrPicker
+                  vocab={testProfile.omnivoice_vocab}
+                  value={testPrompt}
+                  onChange={setTestPrompt}
+                />
+              </div>
+            )}
+
+            {/* 2b) VoiceDesign / CustomVoice 자유 스타일 묘사 입력 + 빠른 프리셋 칩 */}
+            {(testProfile
+              ? testProfile.supports_freeform_instruct
+              : testModel.supports_voice_design ||
+                testModel.backend === "crispasr_qwen3_customvoice") && (
               <div className="space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <label className="text-xs font-bold text-[var(--color-text-secondary)]">
-                    {testModel.supports_voice_design
+                    {testModel.backend === "crispasr_qwen3_voicedesign"
                       ? "목소리 분위기 묘사 (영문/한글 — VoiceDesign이 새 음색 창조)"
                       : "감정 · 낭독 스타일 지시 (선택 사항 · 비워두면 순수 성우 음색)"}
                   </label>
-                  {testModel.supports_voice_design && (
+                  {testModel.backend === "crispasr_qwen3_voicedesign" && (
                     <button
                       type="button"
                       disabled={testBusy}
@@ -840,12 +947,39 @@ export function ModelHubPage() {
               </div>
             )}
 
-            {/* 3) Qwen3-TTS 0.6B Base (목소리 복제 모델): 참조 WAV 선택 옵션 */}
-            {testModel.supports_cloning && (
+            {/* 2c) VoxCPM2 / Chatterbox 제로샷 시드 리롤 안내 */}
+            {(testModel.backend === "crispasr_voxcpm2" ||
+              testModel.backend === "crispasr_chatterbox") && (
+              <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)] text-xs">
+                <span className="text-[var(--color-text-secondary)]">
+                  {testModel.backend === "crispasr_voxcpm2"
+                    ? "VoxCPM2 48kHz: 참조 WAV 없이 바로 제로샷 낭독하거나, 아래에서 3~10초 WAV를 넣어 음색을 복제할 수 있습니다."
+                    : "Chatterbox Multilingual v3: 아래 [모델별 전문가 옵션]에서 감정 강도(Exaggeration)와 CFG 가이던스를 세밀하게 조절할 수 있습니다."}
+                </span>
+                <button
+                  type="button"
+                  disabled={testBusy}
+                  onClick={() => {
+                    const nextSeed = Math.floor(Math.random() * 90000) + 1000;
+                    setTestSeed(nextSeed);
+                    handleRunVoicePreview(undefined, nextSeed, false);
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-[var(--color-bg-surface)] hover:bg-[var(--color-border-subtle)] text-[11px] font-bold flex items-center gap-1 shrink-0"
+                >
+                  <Dices className="w-3.5 h-3.5 text-[var(--color-accent-500)]" />
+                  다른 시드 (#{testSeed})
+                </button>
+              </div>
+            )}
+
+            {/* 3) 참조 WAV 복제 옵션 (Qwen3 0.6B Base · VoxCPM2 · CosyVoice 3 · OmniVoice 공용) */}
+            {(testProfile ? testProfile.supports_wav_cloning : testModel.supports_cloning) && (
               <div className="p-3 rounded-xl bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)] space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="text-xs font-bold">
-                    목소리 복제 참조 WAV (비워두면 공식 기본 AI 보이스팩으로 테스트)
+                    {testModel.backend === "crispasr_qwen3_tts"
+                      ? "목소리 복제 참조 WAV (비워두면 공식 기본 AI 보이스팩으로 테스트)"
+                      : "선택 사항 · 목소리 복제 참조 WAV (비워두면 위 내장 성우/제로샷으로 테스트)"}
                   </div>
                   <div className="flex items-center gap-1.5">
                     <button
@@ -865,7 +999,7 @@ export function ModelHubPage() {
                         }}
                         className="px-2 py-1 rounded-lg bg-[var(--color-bg-surface)] text-[11px]"
                       >
-                        기본팩으로 초기화
+                        선택 해제
                       </button>
                     )}
                   </div>
@@ -924,6 +1058,16 @@ export function ModelHubPage() {
                 className="md:col-span-2 px-3 py-2 rounded-xl bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)] text-xs outline-none"
               />
             </div>
+
+            {/* 4) 모델 특성별 전문가 옵션 (접힘 기본 — 오디오북 최적 기본값 운영) */}
+            <TtsExpertOptionsPanel
+              profile={testProfile}
+              params={testExpertParams}
+              onChange={setTestExpertParams}
+              onSave={handleSaveTestExpertParams}
+              onReset={handleResetTestExpertParams}
+              saving={savingExpert}
+            />
 
             {/* 실행 버튼 + 재생기 + 성우 보관함 저장 */}
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1078,6 +1222,16 @@ export function ModelHubPage() {
                       {m.supports_voice_design && (
                         <span className="px-1.5 py-0.5 rounded bg-[var(--color-accent-soft)] text-[var(--color-accent-500)] text-[10px] font-bold inline-flex items-center gap-0.5">
                           <Sparkles className="w-2.5 h-2.5" /> 목소리 창조 · 단독 낭독
+                        </span>
+                      )}
+                      {m.tags.includes("48kHz") && (
+                        <span className="px-1.5 py-0.5 rounded bg-[var(--color-status-pass)]/15 text-[var(--color-status-pass)] text-[10px] font-bold">
+                          48kHz 스튜디오 음질
+                        </span>
+                      )}
+                      {m.tags.includes("비상업용(CC-BY-NC)") && (
+                        <span className="px-1.5 py-0.5 rounded bg-[var(--color-status-warn)]/15 text-[var(--color-status-warn)] text-[10px] font-bold">
+                          ⚠ 비상업용 (CC-BY-NC)
                         </span>
                       )}
                       {m.uncensored_verbatim && m.role === "LlmAnalysis" && !isBuiltin && (

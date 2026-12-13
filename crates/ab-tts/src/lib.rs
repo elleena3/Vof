@@ -1,4 +1,10 @@
+pub mod model_profiles;
 pub mod preview_cache;
+pub use model_profiles::{
+    omnivoice_instruct_schema, profile_for_tts_model, sanitize_omnivoice_instruct,
+    OmniVoiceAttrChoice, OmniVoiceInstructSchema, TtsExpertKnobSpec, TtsExpertParams,
+    TtsModelProfile,
+};
 pub use preview_cache::{
     compute_preview_cache_key, CachedVoicePreviewEntry, PreviewCacheKeyInput,
     VoicePreviewCacheStore, MAX_CACHED_VOICE_PREVIEWS,
@@ -214,6 +220,57 @@ pub fn presets_for_tts_backend(backend: &str) -> Vec<VoicePresetOption> {
                 description: "생동감 있는 중저음 남성 음색".into(),
             },
         ]
+    } else if backend.contains("cosyvoice3") {
+        vec![
+            VoicePresetOption {
+                id: "fleurs-ko".into(),
+                label: "FLEURS-KO · 한국어 내장 성우 ★".into(),
+                gender: "Neutral".into(),
+                description: "CosyVoice 3 기본 한국어 내장 성우 (24kHz · 다국어 교차 낭독 지원)".into(),
+            },
+            VoicePresetOption {
+                id: "fleurs-en".into(),
+                label: "FLEURS-EN · 영어 내장 성우".into(),
+                gender: "Neutral".into(),
+                description: "영어 표준 음색 (다국어 낭독 지원)".into(),
+            },
+            VoicePresetOption {
+                id: "fleurs-ja".into(),
+                label: "FLEURS-JA · 일본어 내장 성우".into(),
+                gender: "Neutral".into(),
+                description: "일본어 표준 음색 (다국어 낭독 지원)".into(),
+            },
+            VoicePresetOption {
+                id: "fleurs-zh".into(),
+                label: "FLEURS-ZH · 중국어 내장 성우".into(),
+                gender: "Neutral".into(),
+                description: "중국어 표준 음색".into(),
+            },
+            VoicePresetOption {
+                id: "zero_shot".into(),
+                label: "Zero-Shot · 공식 기본 성우".into(),
+                gender: "Female".into(),
+                description: "FunAudioLLM CosyVoice 3 기본 제로샷 레퍼런스 성우".into(),
+            },
+            VoicePresetOption {
+                id: "fleurs-de".into(),
+                label: "FLEURS-DE · 독일어 내장 성우".into(),
+                gender: "Neutral".into(),
+                description: "독일어 표준 음색".into(),
+            },
+            VoicePresetOption {
+                id: "fleurs-fr".into(),
+                label: "FLEURS-FR · 프랑스어 내장 성우".into(),
+                gender: "Neutral".into(),
+                description: "프랑스어 표준 음색".into(),
+            },
+            VoicePresetOption {
+                id: "fleurs-es".into(),
+                label: "FLEURS-ES · 스페인어 내장 성우".into(),
+                gender: "Neutral".into(),
+                description: "스페인어 표준 음색".into(),
+            },
+        ]
     } else if backend.contains("kokoro") {
         vec![VoicePresetOption {
             id: "af_heart".into(),
@@ -306,6 +363,7 @@ pub struct SynthRequest {
     pub seed: i64,
     pub temperature: f32,
     pub speed_rate: f32,
+    pub expert: TtsExpertParams,
 }
 
 #[derive(Debug, Clone)]
@@ -542,6 +600,203 @@ fn default_qwen3_customvoice_for_lang(lang: &str) -> &'static str {
     }
 }
 
+fn is_valid_cosyvoice3_voice(v: &str) -> bool {
+    matches!(
+        v.to_lowercase().as_str(),
+        "fleurs-ko"
+            | "fleurs-en"
+            | "fleurs-ja"
+            | "fleurs-zh"
+            | "fleurs-de"
+            | "fleurs-fr"
+            | "fleurs-es"
+            | "zero_shot"
+    )
+}
+
+fn default_cosyvoice3_voice_for_lang(lang: &str) -> &'static str {
+    match lang.trim().to_lowercase().as_str() {
+        "ko" => "fleurs-ko",
+        "ja" => "fleurs-ja",
+        "zh" => "fleurs-zh",
+        "de" => "fleurs-de",
+        "fr" => "fleurs-fr",
+        "es" => "fleurs-es",
+        _ => "fleurs-en",
+    }
+}
+
+/// CrispASR v0.8.59 `/v1/audio/speech` 모델 백엔드별 JSON 페이로드 생성기
+pub fn build_crispasr_speech_payload(backend: &str, req: &SynthRequest) -> serde_json::Value {
+    let route = route_emotion_to_anchor(req.emotion);
+    let speed = (req.speed_rate * route.speed_mult).clamp(0.5, 2.0);
+    let base_temp = req.expert.temperature.unwrap_or(req.temperature);
+    let temp = (base_temp + route.temp_delta).clamp(0.0, 1.3);
+    let lang = if req.lang.trim().is_empty() || req.lang.eq_ignore_ascii_case("original") {
+        "ko".to_string()
+    } else {
+        req.lang.trim().to_lowercase()
+    };
+
+    let mut payload = serde_json::json!({
+        "model": backend,
+        "input": req.text,
+        "language": lang,
+        "speed": speed,
+        "seed": req.seed.unsigned_abs(),
+        "response_format": "wav",
+        "spoken_disclaimer": false,
+        "marking_attestation": "Local audiobook production; operator provides AI disclosure in output metadata"
+    });
+
+    if backend == "supertonic" {
+        let preset = req
+            .preset_slot
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| is_valid_supertonic_preset(s))
+            .unwrap_or("F1");
+        payload["voice"] = serde_json::Value::String(preset.to_string());
+        if let Some(steps) = req.expert.num_steps {
+            payload["num_steps"] = serde_json::json!(steps.clamp(2, 16));
+        }
+    } else if backend.contains("voicedesign") {
+        payload["temperature"] = serde_json::json!(temp.clamp(0.15, 1.2));
+        let instr = req
+            .voice_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Warm, clear, calm audiobook narrator voice with natural pacing");
+        payload["instructions"] = serde_json::Value::String(instr.to_string());
+    } else if backend.contains("customvoice") {
+        payload["temperature"] = serde_json::json!(temp.clamp(0.15, 1.2));
+        let spk = req
+            .preset_slot
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| is_valid_qwen3_customvoice_speaker(s))
+            .map(|s| s.to_lowercase())
+            .unwrap_or_else(|| default_qwen3_customvoice_for_lang(&lang).to_string());
+        payload["voice"] = serde_json::Value::String(spk);
+        if let Some(instr) = req
+            .voice_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            payload["instructions"] = serde_json::Value::String(instr.to_string());
+        }
+    } else if backend.contains("qwen3-tts") {
+        payload["temperature"] = serde_json::json!(temp.clamp(0.15, 1.2));
+        // CrispASR qwen3-tts Base는 --voice-dir 내부 파일 매칭 시 확장자 없는 bare stem을 요구함
+        if let Some(anchor) = &req.anchor_wav_path {
+            if let Some(stem) = anchor.file_stem().and_then(|s| s.to_str()) {
+                payload["voice"] = serde_json::Value::String(stem.to_string());
+                payload["consent_attestation"] =
+                    serde_json::Value::String("Local user-created audiobook voice anchor".into());
+            }
+        }
+        if let Some(rt) = &req.anchor_transcript {
+            if !rt.trim().is_empty() {
+                payload["ref_text"] = serde_json::Value::String(rt.clone());
+            }
+        }
+    } else if backend.contains("voxcpm2") {
+        // VoxCPM2: 48kHz tokenizer-free CFM — 참조 WAV가 있으면 복제, 없으면 제로샷
+        let steps = req.expert.num_steps.unwrap_or(10).clamp(4, 24);
+        payload["num_steps"] = serde_json::json!(steps);
+        if let Some(anchor) = &req.anchor_wav_path {
+            if let Some(stem) = anchor.file_stem().and_then(|s| s.to_str()) {
+                payload["voice"] = serde_json::Value::String(stem.to_string());
+                payload["consent_attestation"] =
+                    serde_json::Value::String("Local user-created audiobook voice anchor".into());
+            }
+        }
+    } else if backend.contains("cosyvoice3") {
+        // CosyVoice 3: 0.0 greedy는 silent_tokens 루프 위험 → 최소 0.25 보장 (기본 0.8)
+        let cv_temp = req.expert.temperature.unwrap_or(0.8).clamp(0.25, 1.3);
+        payload["temperature"] = serde_json::json!(cv_temp);
+        // CosyVoice 3 내장 보이스 뱅크(fleurs-ko 등)와 WAV 복제 모두 CrispASR v0.8.59의 consent_attestation 필수
+        payload["consent_attestation"] =
+            serde_json::Value::String("Local user-authorized audiobook voice reference".into());
+        if let Some(anchor) = &req.anchor_wav_path {
+            if let Some(stem) = anchor.file_stem().and_then(|s| s.to_str()) {
+                payload["voice"] = serde_json::Value::String(stem.to_string());
+            }
+            if let Some(rt) = &req.anchor_transcript {
+                if !rt.trim().is_empty() {
+                    payload["ref_text"] = serde_json::Value::String(rt.clone());
+                }
+            }
+        } else {
+            let baked = req
+                .preset_slot
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| is_valid_cosyvoice3_voice(s))
+                .map(|s| s.to_lowercase())
+                .unwrap_or_else(|| default_cosyvoice3_voice_for_lang(&lang).to_string());
+            payload["voice"] = serde_json::Value::String(baked);
+        }
+    } else if backend.contains("chatterbox") {
+        // Chatterbox Multilingual v3: 감정 과장(exaggeration)·CFG·샘플링 파라미터 풀 지원
+        let cb_temp = req.expert.temperature.unwrap_or(0.8).clamp(0.2, 1.3);
+        let exag = req.expert.exaggeration.unwrap_or(0.5).clamp(0.0, 2.0);
+        let cfg = req.expert.cfg_scale.unwrap_or(0.5).clamp(0.0, 1.0);
+        let steps = req.expert.num_steps.unwrap_or(10).clamp(4, 20);
+        let top_p = req.expert.top_p.unwrap_or(0.95).clamp(0.5, 1.0);
+        let rep = req.expert.repetition_penalty.unwrap_or(1.2).clamp(1.0, 2.0);
+        payload["temperature"] = serde_json::json!(cb_temp);
+        payload["exaggeration"] = serde_json::json!(exag);
+        payload["cfg_scale"] = serde_json::json!(cfg);
+        payload["num_steps"] = serde_json::json!(steps);
+        payload["top_p"] = serde_json::json!(top_p);
+        payload["repetition_penalty"] = serde_json::json!(rep);
+    } else if backend.contains("omnivoice") {
+        // OmniVoice: 공식 48개 폐쇄 어휘로 검증된 instructions만 전송(HTTP 400 차단) + num_steps + 선택적 duration
+        let steps = req.expert.num_steps.unwrap_or(24).clamp(8, 48);
+        payload["num_steps"] = serde_json::json!(steps);
+        if let Some(dur) = req.expert.target_duration_s {
+            if dur > 0.05 {
+                payload["duration"] = serde_json::json!(dur.clamp(0.2, 60.0));
+            }
+        }
+        if let Some(raw_prompt) = req.voice_prompt.as_deref() {
+            if let Some(clean_instr) = sanitize_omnivoice_instruct(raw_prompt) {
+                payload["instructions"] = serde_json::Value::String(clean_instr);
+            }
+        }
+        if let Some(anchor) = &req.anchor_wav_path {
+            if let Some(stem) = anchor.file_stem().and_then(|s| s.to_str()) {
+                payload["voice"] = serde_json::Value::String(stem.to_string());
+                payload["consent_attestation"] =
+                    serde_json::Value::String("Local user-created audiobook voice anchor".into());
+            }
+            if let Some(rt) = &req.anchor_transcript {
+                if !rt.trim().is_empty() {
+                    payload["ref_text"] = serde_json::Value::String(rt.clone());
+                }
+            }
+        }
+    } else if backend.contains("kokoro") {
+        if let Some(preset) = req
+            .preset_slot
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| s.contains('_') && s.len() >= 4)
+        {
+            payload["voice"] = serde_json::Value::String(preset.to_string());
+        }
+    } else if let Some(preset) = &req.preset_slot {
+        if !preset.trim().is_empty() {
+            payload["voice"] = serde_json::Value::String(preset.trim().to_string());
+        }
+    }
+
+    payload
+}
+
 #[async_trait]
 impl TTSEngine for CrispAsrTtsEngine {
     fn engine_name(&self) -> &str {
@@ -549,89 +804,7 @@ impl TTSEngine for CrispAsrTtsEngine {
     }
 
     async fn synthesize(&self, req: &SynthRequest) -> Result<SynthAudio> {
-        let route = route_emotion_to_anchor(req.emotion);
-        let speed = (req.speed_rate * route.speed_mult).clamp(0.5, 2.0);
-        let temp = (req.temperature + route.temp_delta).clamp(0.0, 1.2);
-        let lang = if req.lang.trim().is_empty() || req.lang.eq_ignore_ascii_case("original") {
-            "ko".to_string()
-        } else {
-            req.lang.trim().to_lowercase()
-        };
-
-        let mut payload = serde_json::json!({
-            "model": self.backend,
-            "input": req.text,
-            "language": lang,
-            "speed": speed,
-            "seed": req.seed.unsigned_abs(),
-            "response_format": "wav",
-            "spoken_disclaimer": false
-        });
-
-        if self.backend == "supertonic" {
-            let preset = req
-                .preset_slot
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| is_valid_supertonic_preset(s))
-                .unwrap_or("F1");
-            payload["voice"] = serde_json::Value::String(preset.to_string());
-        } else if self.backend.contains("voicedesign") {
-            payload["temperature"] = serde_json::json!(temp);
-            let instr = req
-                .voice_prompt
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("Warm, clear, calm audiobook narrator voice with natural pacing");
-            payload["instructions"] = serde_json::Value::String(instr.to_string());
-        } else if self.backend.contains("customvoice") {
-            payload["temperature"] = serde_json::json!(temp);
-            let spk = req
-                .preset_slot
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| is_valid_qwen3_customvoice_speaker(s))
-                .map(|s| s.to_lowercase())
-                .unwrap_or_else(|| default_qwen3_customvoice_for_lang(&lang).to_string());
-            payload["voice"] = serde_json::Value::String(spk);
-            if let Some(instr) = req
-                .voice_prompt
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                payload["instructions"] = serde_json::Value::String(instr.to_string());
-            }
-        } else if self.backend.contains("qwen3-tts") {
-            payload["temperature"] = serde_json::json!(temp);
-            // CrispASR qwen3-tts Base는 --voice-dir 내부 파일 매칭 시 확장자 없는 bare stem을 요구함
-            if let Some(anchor) = &req.anchor_wav_path {
-                if let Some(stem) = anchor.file_stem().and_then(|s| s.to_str()) {
-                    payload["voice"] = serde_json::Value::String(stem.to_string());
-                    payload["consent_attestation"] =
-                        serde_json::Value::String("Local user-created audiobook voice anchor".into());
-                }
-            }
-            if let Some(rt) = &req.anchor_transcript {
-                if !rt.trim().is_empty() {
-                    payload["ref_text"] = serde_json::Value::String(rt.clone());
-                }
-            }
-        } else if self.backend.contains("kokoro") {
-            if let Some(preset) = req
-                .preset_slot
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| s.contains('_') && s.len() >= 4)
-            {
-                payload["voice"] = serde_json::Value::String(preset.to_string());
-            }
-        } else if let Some(preset) = &req.preset_slot {
-            if !preset.trim().is_empty() {
-                payload["voice"] = serde_json::Value::String(preset.trim().to_string());
-            }
-        }
+        let payload = build_crispasr_speech_payload(&self.backend, req);
 
         let resp = self
             .http
@@ -841,6 +1014,7 @@ mod tests {
                 seed: 42,
                 temperature: 0.7,
                 speed_rate: 1.0,
+                expert: TtsExpertParams::default(),
             })
             .await
             .unwrap();
@@ -890,6 +1064,7 @@ mod tests {
                 seed: 7,
                 temperature: 0.7,
                 speed_rate: 1.0,
+                expert: TtsExpertParams::default(),
             })
             .await
             .unwrap();
@@ -937,6 +1112,7 @@ mod tests {
                 seed: 9,
                 temperature: 0.7,
                 speed_rate: 1.0,
+                expert: TtsExpertParams::default(),
             })
             .await
             .unwrap();
@@ -944,9 +1120,50 @@ mod tests {
     }
 
     #[test]
-    fn preset_catalog_lists_10_supertonic_and_9_customvoice() {
+    fn preset_catalog_and_latest_gguf_payloads_match_crispasr_contract() {
         assert_eq!(presets_for_tts_backend("supertonic").len(), 10);
         assert_eq!(presets_for_tts_backend("qwen3-tts-1.7b-customvoice").len(), 9);
+        assert_eq!(presets_for_tts_backend("cosyvoice3-tts-rl").len(), 8);
         assert_eq!(presets_for_tts_backend("kokoro").len(), 1);
+
+        let base_req = SynthRequest {
+            text: "최신 네이티브 음성 테스트".into(),
+            lang: "ko".into(),
+            speaker_id: "narrator".into(),
+            emotion: EmotionTag::Neutral,
+            anchor_wav_path: None,
+            anchor_transcript: None,
+            preset_slot: None,
+            voice_prompt: Some("female, young adult, invalid phrase".into()),
+            seed: 42,
+            temperature: 0.7,
+            speed_rate: 1.0,
+            expert: TtsExpertParams {
+                num_steps: Some(16),
+                temperature: Some(0.9),
+                cfg_scale: Some(0.4),
+                exaggeration: Some(1.1),
+                top_p: Some(0.9),
+                repetition_penalty: Some(1.3),
+                target_duration_s: Some(4.5),
+            },
+        };
+
+        let ov = build_crispasr_speech_payload("omnivoice", &base_req);
+        assert_eq!(ov["instructions"], "female, young adult");
+        assert_eq!(ov["num_steps"], 16);
+        assert_eq!(ov["duration"], 4.5);
+
+        let cv3 = build_crispasr_speech_payload("cosyvoice3-tts-rl", &base_req);
+        assert_eq!(cv3["voice"], "fleurs-ko");
+        assert!(cv3["consent_attestation"].as_str().unwrap().len() > 5);
+
+        let cb = build_crispasr_speech_payload("chatterbox", &base_req);
+        assert!((cb["exaggeration"].as_f64().unwrap() - 1.1).abs() < 1e-3);
+        assert!((cb["cfg_scale"].as_f64().unwrap() - 0.4).abs() < 1e-3);
+        assert_eq!(cb["num_steps"], 16);
+
+        let vox = build_crispasr_speech_payload("voxcpm2-tts", &base_req);
+        assert_eq!(vox["num_steps"], 16);
     }
 }

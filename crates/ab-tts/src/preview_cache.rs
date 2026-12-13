@@ -1,3 +1,4 @@
+use crate::model_profiles::{sanitize_omnivoice_instruct, TtsExpertParams};
 use anyhow::Result;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,7 @@ pub struct PreviewCacheKeyInput<'a> {
     pub seed: i64,
     pub ref_wav_path: Option<&'a Path>,
     pub ref_text: Option<&'a str>,
+    pub expert: Option<&'a TtsExpertParams>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,6 +64,10 @@ fn ref_wav_fingerprint(path: Option<&Path>) -> String {
     format!("{}|{}|{}", p.to_string_lossy(), len, mtime)
 }
 
+fn round_opt_f32(v: Option<f32>) -> Option<i32> {
+    v.map(|x| (x * 100.0).round() as i32)
+}
+
 /// 모델 특성에 맞춰 불필요한 파라미터(예: Supertonic의 무관한 프롬프트·시드)를 정규화해
 /// 결정론적 미리듣기 캐시 키를 생성합니다.
 pub fn compute_preview_cache_key(input: &PreviewCacheKeyInput<'_>) -> String {
@@ -69,6 +75,10 @@ pub fn compute_preview_cache_key(input: &PreviewCacheKeyInput<'_>) -> String {
     let is_voice_design = backend.contains("voicedesign");
     let is_custom_voice = backend.contains("customvoice");
     let is_preset_only = backend.contains("supertonic") || backend.contains("kokoro");
+    let is_cosyvoice3 = backend.contains("cosyvoice3");
+    let is_voxcpm2 = backend.contains("voxcpm2");
+    let is_omnivoice = backend.contains("omnivoice");
+    let is_chatterbox = backend.contains("chatterbox");
     let is_clone_base = backend == "qwen3-tts";
 
     let norm_lang = if input.lang.trim().is_empty() || input.lang.eq_ignore_ascii_case("original") {
@@ -79,7 +89,7 @@ pub fn compute_preview_cache_key(input: &PreviewCacheKeyInput<'_>) -> String {
     let speed_q = (input.speed_rate.clamp(0.5, 2.0) * 100.0).round() as i32;
     let norm_text = input.text.trim();
 
-    let norm_preset = if is_preset_only || is_custom_voice {
+    let norm_preset = if is_preset_only || is_custom_voice || is_cosyvoice3 {
         let raw = input.preset_slot.unwrap_or("").trim();
         if backend.contains("supertonic") {
             raw.to_uppercase()
@@ -90,17 +100,23 @@ pub fn compute_preview_cache_key(input: &PreviewCacheKeyInput<'_>) -> String {
         String::new()
     };
 
-    // Supertonic/Kokoro는 voice_prompt를 무시하므로 캐시 키에서 제외해 불필요한 재합성을 방지
+    // Supertonic/Kokoro/VoxCPM2/CosyVoice3/Chatterbox는 voice_prompt를 무시하므로 제외, OmniVoice는 공식 어휘로 정규화
     let norm_prompt = if is_voice_design || is_custom_voice {
         input.voice_prompt.unwrap_or("").trim().to_string()
+    } else if is_omnivoice {
+        sanitize_omnivoice_instruct(input.voice_prompt.unwrap_or("")).unwrap_or_default()
     } else {
         String::new()
     };
 
-    // VoiceDesign은 시드마다 음색이 달라지므로 seed를 키에 포함, 고정 성우 프리셋/복제 모델은 0으로 정규화
-    let norm_seed = if is_voice_design { input.seed } else { 0 };
+    // 음색이 시드에 따라 크게 바뀌는 창조/제로샷 모델은 seed 포함, 고정 프리셋/복제 모델은 0으로 정규화
+    let norm_seed = if is_voice_design || is_omnivoice || is_chatterbox || (is_voxcpm2 && input.ref_wav_path.is_none()) {
+        input.seed
+    } else {
+        0
+    };
 
-    let norm_ref = if is_clone_base {
+    let norm_ref = if is_clone_base || is_voxcpm2 || is_omnivoice || (is_cosyvoice3 && input.ref_wav_path.is_some()) {
         format!(
             "{}|{}",
             ref_wav_fingerprint(input.ref_wav_path),
@@ -110,8 +126,40 @@ pub fn compute_preview_cache_key(input: &PreviewCacheKeyInput<'_>) -> String {
         String::new()
     };
 
+    // 전문가 파라미터는 실제로 이 백엔드가 해석하고 기본값과 다를 때만 키에 반영
+    let exp = input.expert.cloned().unwrap_or_default();
+    let expert_tag = if backend.contains("supertonic") {
+        serde_json::json!({ "steps": exp.num_steps.filter(|&s| s != 5) })
+    } else if is_voxcpm2 {
+        serde_json::json!({ "steps": exp.num_steps.filter(|&s| s != 10) })
+    } else if is_omnivoice {
+        serde_json::json!({
+            "steps": exp.num_steps.filter(|&s| s != 24),
+            "dur": round_opt_f32(exp.target_duration_s.filter(|&d| d > 0.05))
+        })
+    } else if is_chatterbox {
+        serde_json::json!({
+            "exag": round_opt_f32(exp.exaggeration.filter(|&v| (v - 0.5).abs() > 0.01)),
+            "cfg": round_opt_f32(exp.cfg_scale.filter(|&v| (v - 0.5).abs() > 0.01)),
+            "temp": round_opt_f32(exp.temperature.filter(|&v| (v - 0.8).abs() > 0.01)),
+            "steps": exp.num_steps.filter(|&s| s != 10),
+            "top_p": round_opt_f32(exp.top_p.filter(|&v| (v - 0.95).abs() > 0.01)),
+            "rep": round_opt_f32(exp.repetition_penalty.filter(|&v| (v - 1.2).abs() > 0.01)),
+        })
+    } else if is_cosyvoice3 {
+        serde_json::json!({
+            "temp": round_opt_f32(exp.temperature.filter(|&v| (v - 0.8).abs() > 0.01))
+        })
+    } else if is_voice_design || is_custom_voice || is_clone_base {
+        serde_json::json!({
+            "temp": round_opt_f32(exp.temperature.filter(|&v| (v - 0.7).abs() > 0.01))
+        })
+    } else {
+        serde_json::json!({})
+    };
+
     let canonical = serde_json::json!({
-        "v": 1,
+        "v": 2,
         "model_id": input.model_id.trim(),
         "backend": backend,
         "lang": norm_lang,
@@ -121,6 +169,7 @@ pub fn compute_preview_cache_key(input: &PreviewCacheKeyInput<'_>) -> String {
         "prompt": norm_prompt,
         "seed": norm_seed,
         "ref": norm_ref,
+        "expert": expert_tag,
     });
 
     let mut hasher = Sha256::new();
@@ -286,7 +335,12 @@ mod tests {
             seed: 42,
             ref_wav_path: None,
             ref_text: None,
+            expert: None,
         });
+        let def_exp = TtsExpertParams {
+            num_steps: Some(5),
+            ..Default::default()
+        };
         let k2 = compute_preview_cache_key(&PreviewCacheKeyInput {
             model_id: "supertonic3_onnx",
             backend: "supertonic",
@@ -298,8 +352,28 @@ mod tests {
             seed: 99999,
             ref_wav_path: None,
             ref_text: None,
+            expert: Some(&def_exp),
         });
         assert_eq!(k1, k2);
+
+        let hi_steps = TtsExpertParams {
+            num_steps: Some(10),
+            ..Default::default()
+        };
+        let k_steps = compute_preview_cache_key(&PreviewCacheKeyInput {
+            model_id: "supertonic3_onnx",
+            backend: "supertonic",
+            lang: "ko",
+            speed_rate: 1.0,
+            text: "안녕하세요 테스트입니다.",
+            preset_slot: Some("F1"),
+            voice_prompt: None,
+            seed: 42,
+            ref_wav_path: None,
+            ref_text: None,
+            expert: Some(&hi_steps),
+        });
+        assert_ne!(k1, k_steps);
 
         let k_f2 = compute_preview_cache_key(&PreviewCacheKeyInput {
             model_id: "supertonic3_onnx",
@@ -312,6 +386,7 @@ mod tests {
             seed: 42,
             ref_wav_path: None,
             ref_text: None,
+            expert: None,
         });
         assert_ne!(k1, k_f2);
     }
@@ -329,6 +404,7 @@ mod tests {
             seed: 1001,
             ref_wav_path: None,
             ref_text: None,
+            expert: None,
         };
         let mut diff_seed = base.clone();
         diff_seed.seed = 2002;

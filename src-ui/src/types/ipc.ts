@@ -372,6 +372,83 @@ export interface AnchorGenResult {
   has_wespeaker_embedding: boolean;
 }
 
+export interface TtsExpertParams {
+  num_steps?: number | null;
+  temperature?: number | null;
+  cfg_scale?: number | null;
+  exaggeration?: number | null;
+  top_p?: number | null;
+  repetition_penalty?: number | null;
+  target_duration_s?: number | null;
+}
+
+export interface TtsExpertKnobSpec {
+  key: keyof TtsExpertParams;
+  label: string;
+  description: string;
+  min: number;
+  max: number;
+  step: number;
+  default_value: number;
+  is_integer: boolean;
+}
+
+export interface OmniVoiceAttrChoice {
+  value: string;
+  label: string;
+}
+
+export interface OmniVoiceInstructSchema {
+  genders: OmniVoiceAttrChoice[];
+  ages: OmniVoiceAttrChoice[];
+  pitches: OmniVoiceAttrChoice[];
+  styles: OmniVoiceAttrChoice[];
+}
+
+export interface TtsModelProfile {
+  model_id: string;
+  backend: string;
+  native_sample_rate: number;
+  license_label: string;
+  non_commercial_notice: string | null;
+  voice_mode: string;
+  presets: VoicePresetOption[];
+  omnivoice_vocab: OmniVoiceInstructSchema | null;
+  expert_knobs: TtsExpertKnobSpec[];
+  default_expert_params: TtsExpertParams;
+  supports_freeform_instruct: boolean;
+  supports_wav_cloning: boolean;
+}
+
+export interface SeamlessJoinOptions {
+  trim_silence: boolean;
+  trim_threshold_db: number;
+  trim_keep_pad_ms: number;
+  sentence_gap_ms: number;
+  paragraph_gap_ms: number;
+  crossfade_ms: number;
+  comfort_noise_dbfs: number;
+  target_lufs: number;
+}
+
+export interface VideoMuxOptions {
+  video_path: string;
+  output_path?: string | null;
+  keep_original_audio: boolean;
+  original_audio_volume: number;
+  narration_volume: number;
+  embed_subtitles_srt: boolean;
+  trim_to_shortest: boolean;
+}
+
+export interface VideoMuxResult {
+  output_path: string;
+  size_bytes: number;
+  elapsed_ms: number;
+  mixed_original_audio: boolean;
+  embedded_subtitles: boolean;
+}
+
 export type AppEvent =
   | { kind: "SystemHeartbeat"; available_ram_gb: number; battery_pct: number | null; on_ac: boolean }
   | { kind: "UpdateAvailable"; info: AppUpdateInfo }

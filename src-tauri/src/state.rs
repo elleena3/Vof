@@ -41,7 +41,11 @@ impl WarmPreviewTtsServer {
         if !self.server.is_alive() {
             return false;
         }
-        let voice_dir_match = if backend == "qwen3-tts" {
+        let needs_voice_dir = backend == "qwen3-tts"
+            || backend.contains("voxcpm2")
+            || backend.contains("cosyvoice3")
+            || backend.contains("omnivoice");
+        let voice_dir_match = if needs_voice_dir {
             self.voice_dir.as_ref() == voice_dir
                 && self.default_voice_file.as_ref() == default_voice_file
         } else {

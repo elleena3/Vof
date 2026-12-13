@@ -433,6 +433,228 @@
       ]
     },
     {
+      "model_id": "cosyvoice3_rl_q4k",
+      "display_name": "CosyVoice 3 0.5B RL (초고속 다국어 · 한국어 포함 8성우 + WAV 복제)",
+      "role": "TtsMain",
+      "backend": "crispasr_cosyvoice3_rl",
+      "supported_devices": ["cpu", "vulkan", "cuda"],
+      "is_new": true,
+      "is_builtin": false,
+      "min_available_ram_gb": 2.5,
+      "min_vram_gb_for_gpu": 3.0,
+      "requires_nvme": false,
+      "min_free_disk_gb": 2.0,
+      "requires_avx2": false,
+      "default_ctx": 0,
+      "extra_args": ["--backend", "cosyvoice3-tts-rl"],
+      "ple_relative_path": null,
+      "sample_rate": 24000,
+      "supports_cloning": true,
+      "supports_voice_design": false,
+      "uncensored_verbatim": false,
+      "supported_langs": ["ko", "en", "ja", "zh", "de", "fr", "es", "it", "ru"],
+      "scores": { "speed": 4, "quality": 5, "ram_burden": 2 },
+      "tags": ["최신 RL 튜닝", "Apache-2.0", "8성우+WAV복제", "다국어"],
+      "short_guide": "FunAudioLLM 최신 RL 튜닝 0.5B 모델입니다. 한국어(fleurs-ko) 등 8개 내장 성우와 실시간 WAV 목소리 복제를 모두 지원하며, 발음 정확도와 안정성이 뛰어납니다.",
+      "demo_audio_url": null,
+      "files": [
+        {
+          "relative_path": "tts/cosyvoice3-0.5b/cosyvoice3-llm-rl-q4_k.gguf",
+          "role_tag": "model_primary",
+          "size_bytes": 383891200,
+          "sha256": "PIN_ON_RELEASE",
+          "urls": [
+            "https://huggingface.co/cstr/cosyvoice3-0.5b-2512-GGUF/resolve/main/cosyvoice3-llm-rl-q4_k.gguf",
+            "https://hf-mirror.com/cstr/cosyvoice3-0.5b-2512-GGUF/resolve/main/cosyvoice3-llm-rl-q4_k.gguf"
+          ]
+        },
+        {
+          "relative_path": "tts/cosyvoice3-0.5b/cosyvoice3-flow-q8_0.gguf",
+          "role_tag": "codec",
+          "size_bytes": 360751936,
+          "sha256": "PIN_ON_RELEASE",
+          "urls": [
+            "https://huggingface.co/cstr/cosyvoice3-0.5b-2512-GGUF/resolve/main/cosyvoice3-flow-q8_0.gguf",
+            "https://hf-mirror.com/cstr/cosyvoice3-0.5b-2512-GGUF/resolve/main/cosyvoice3-flow-q8_0.gguf"
+          ]
+        },
+        {
+          "relative_path": "tts/cosyvoice3-0.5b/cosyvoice3-hift-f16.gguf",
+          "role_tag": "vocoder",
+          "size_bytes": 41601888,
+          "sha256": "PIN_ON_RELEASE",
+          "urls": [
+            "https://huggingface.co/cstr/cosyvoice3-0.5b-2512-GGUF/resolve/main/cosyvoice3-hift-f16.gguf",
+            "https://hf-mirror.com/cstr/cosyvoice3-0.5b-2512-GGUF/resolve/main/cosyvoice3-hift-f16.gguf"
+          ]
+        },
+        {
+          "relative_path": "tts/cosyvoice3-0.5b/cosyvoice3-voices.gguf",
+          "role_tag": "voice_bank",
+          "size_bytes": 665472,
+          "sha256": "PIN_ON_RELEASE",
+          "urls": [
+            "https://huggingface.co/cstr/cosyvoice3-0.5b-2512-GGUF/resolve/main/cosyvoice3-voices.gguf",
+            "https://hf-mirror.com/cstr/cosyvoice3-0.5b-2512-GGUF/resolve/main/cosyvoice3-voices.gguf"
+          ]
+        },
+        {
+          "relative_path": "tts/cosyvoice3-0.5b/cosyvoice3-campplus-f16.gguf",
+          "role_tag": "speaker_encoder",
+          "size_bytes": 14153600,
+          "sha256": "PIN_ON_RELEASE",
+          "urls": [
+            "https://huggingface.co/cstr/cosyvoice3-0.5b-2512-GGUF/resolve/main/cosyvoice3-campplus-f16.gguf",
+            "https://hf-mirror.com/cstr/cosyvoice3-0.5b-2512-GGUF/resolve/main/cosyvoice3-campplus-f16.gguf"
+          ]
+        },
+        {
+          "relative_path": "tts/cosyvoice3-0.5b/cosyvoice3-s3tok-f16.gguf",
+          "role_tag": "tokenizer",
+          "size_bytes": 484406944,
+          "sha256": "PIN_ON_RELEASE",
+          "urls": [
+            "https://huggingface.co/cstr/cosyvoice3-0.5b-2512-GGUF/resolve/main/cosyvoice3-s3tok-f16.gguf",
+            "https://hf-mirror.com/cstr/cosyvoice3-0.5b-2512-GGUF/resolve/main/cosyvoice3-s3tok-f16.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "model_id": "voxcpm2_q4k",
+      "display_name": "VoxCPM2 2B (48kHz 스튜디오 초고음질 · 30개국어 · 제로샷 & 복제)",
+      "role": "TtsMain",
+      "backend": "crispasr_voxcpm2",
+      "supported_devices": ["cpu", "vulkan", "cuda"],
+      "is_new": true,
+      "is_builtin": false,
+      "min_available_ram_gb": 4.0,
+      "min_vram_gb_for_gpu": 5.0,
+      "requires_nvme": false,
+      "min_free_disk_gb": 2.5,
+      "requires_avx2": false,
+      "default_ctx": 0,
+      "extra_args": ["--backend", "voxcpm2-tts"],
+      "ple_relative_path": null,
+      "sample_rate": 48000,
+      "supports_cloning": true,
+      "supports_voice_design": false,
+      "uncensored_verbatim": false,
+      "supported_langs": ["ko", "en", "ja", "zh", "de", "fr", "es", "it", "pt", "ru", "vi", "th", "id", "ar", "hi"],
+      "scores": { "speed": 3, "quality": 5, "ram_burden": 3 },
+      "tags": ["48kHz 초고음질", "Apache-2.0", "단일 GGUF", "30개국어"],
+      "short_guide": "OpenBMB 최신 2B 토크나이저-프리 디퓨전 모델입니다. 단일 1.69GB 파일로 48kHz 스튜디오 음질의 자연스러운 호흡과 30개국어 제로샷·WAV 복제를 지원합니다.",
+      "demo_audio_url": null,
+      "files": [
+        {
+          "relative_path": "tts/voxcpm2/voxcpm2-q4_k.gguf",
+          "role_tag": "model_primary",
+          "size_bytes": 1689498432,
+          "sha256": "PIN_ON_RELEASE",
+          "urls": [
+            "https://huggingface.co/cstr/voxcpm2-GGUF/resolve/main/voxcpm2-q4_k.gguf",
+            "https://hf-mirror.com/cstr/voxcpm2-GGUF/resolve/main/voxcpm2-q4_k.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "model_id": "chatterbox_v3_q8",
+      "display_name": "Chatterbox Multilingual v3 (감정 과장 제어 · 23개국어 · MIT)",
+      "role": "TtsMain",
+      "backend": "crispasr_chatterbox",
+      "supported_devices": ["cpu", "vulkan", "cuda"],
+      "is_new": true,
+      "is_builtin": false,
+      "min_available_ram_gb": 3.0,
+      "min_vram_gb_for_gpu": 4.0,
+      "requires_nvme": false,
+      "min_free_disk_gb": 1.8,
+      "requires_avx2": false,
+      "default_ctx": 0,
+      "extra_args": ["--backend", "chatterbox"],
+      "ple_relative_path": null,
+      "sample_rate": 24000,
+      "supports_cloning": false,
+      "supports_voice_design": false,
+      "uncensored_verbatim": false,
+      "supported_langs": ["ko", "en", "ja", "zh", "de", "fr", "es", "it", "pt", "ru", "ar", "hi", "pl", "tr"],
+      "scores": { "speed": 3, "quality": 5, "ram_burden": 2 },
+      "tags": ["감정 과장 슬라이더", "MIT 라이선스", "23개국어", "드라마틱"],
+      "short_guide": "ResembleAI 다국어 v3 모델입니다. 전문가 옵션에서 감정 표현 강도(Exaggeration)·CFG·반복 억제를 세밀하게 조절할 수 있어 극적인 소설 낭독에 강합니다.",
+      "demo_audio_url": null,
+      "files": [
+        {
+          "relative_path": "tts/chatterbox-v3/chatterbox-v3-t3-q8_0.gguf",
+          "role_tag": "model_primary",
+          "size_bytes": 639286176,
+          "sha256": "PIN_ON_RELEASE",
+          "urls": [
+            "https://huggingface.co/cstr/chatterbox-GGUF/resolve/main/chatterbox-v3-t3-q8_0.gguf",
+            "https://hf-mirror.com/cstr/chatterbox-GGUF/resolve/main/chatterbox-v3-t3-q8_0.gguf"
+          ]
+        },
+        {
+          "relative_path": "tts/chatterbox-v3/chatterbox-v3-s3gen-q8_0.gguf",
+          "role_tag": "codec",
+          "size_bytes": 364590688,
+          "sha256": "PIN_ON_RELEASE",
+          "urls": [
+            "https://huggingface.co/cstr/chatterbox-GGUF/resolve/main/chatterbox-v3-s3gen-q8_0.gguf",
+            "https://hf-mirror.com/cstr/chatterbox-GGUF/resolve/main/chatterbox-v3-s3gen-q8_0.gguf"
+          ]
+        }
+      ]
+    },
+    {
+      "model_id": "omnivoice_q8",
+      "display_name": "OmniVoice 0.6B (600+ 언어 · 속성 조합 디자인 · 개인/비상업용)",
+      "role": "TtsMain",
+      "backend": "crispasr_omnivoice",
+      "supported_devices": ["cpu", "vulkan", "cuda"],
+      "is_new": true,
+      "is_builtin": false,
+      "min_available_ram_gb": 3.0,
+      "min_vram_gb_for_gpu": 4.0,
+      "requires_nvme": false,
+      "min_free_disk_gb": 2.0,
+      "requires_avx2": false,
+      "default_ctx": 0,
+      "extra_args": ["--backend", "omnivoice"],
+      "ple_relative_path": null,
+      "sample_rate": 24000,
+      "supports_cloning": true,
+      "supports_voice_design": true,
+      "uncensored_verbatim": false,
+      "supported_langs": ["ko", "en", "ja", "zh", "de", "fr", "es", "it", "pt", "ru", "vi", "th", "ar", "hi"],
+      "scores": { "speed": 3, "quality": 4, "ram_burden": 2 },
+      "tags": ["600+ 언어", "속성 디자인+복제", "CC-BY-NC 비상업"],
+      "short_guide": "VoiceStudio의 대표 모델 k2-fsa/OmniVoice를 Zero-Python 네이티브 GGUF로 구동합니다. 성별·연령·음높이·속삭임 조합과 목표 발화 시간 제어를 지원합니다 (가중치 CC-BY-NC 비상업용).",
+      "demo_audio_url": null,
+      "files": [
+        {
+          "relative_path": "tts/omnivoice/omnivoice-q8_0.gguf",
+          "role_tag": "model_primary",
+          "size_bytes": 817748544,
+          "sha256": "PIN_ON_RELEASE",
+          "urls": [
+            "https://huggingface.co/cstr/omnivoice-GGUF/resolve/main/omnivoice-q8_0.gguf",
+            "https://hf-mirror.com/cstr/omnivoice-GGUF/resolve/main/omnivoice-q8_0.gguf"
+          ]
+        },
+        {
+          "relative_path": "tts/omnivoice/omnivoice-tokenizer-f16.gguf",
+          "role_tag": "codec",
+          "size_bytes": 403183616,
+          "sha256": "PIN_ON_RELEASE",
+          "urls": [
+            "https://huggingface.co/cstr/omnivoice-GGUF/resolve/main/omnivoice-tokenizer-f16.gguf",
+            "https://hf-mirror.com/cstr/omnivoice-GGUF/resolve/main/omnivoice-tokenizer-f16.gguf"
+          ]
+        }
+      ]
+    },
+    {
       "model_id": "kokoro_82m_en",
       "display_name": "Kokoro 82M (영어 원서·영문 번역 초고속 GGUF)",
       "role": "TtsMain",

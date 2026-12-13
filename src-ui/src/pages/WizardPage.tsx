@@ -21,10 +21,18 @@ import {
   Dices,
   FolderOpen,
   Volume2,
+  SlidersHorizontal,
+  Film,
+  ChevronDown,
+  ChevronRight,
 } from "lucide-react";
 import { useAppStore } from "../stores/appStore";
 import { ipc, isTauriEnv, resolvePlayableAudioUrl } from "../lib/tauri";
 import { defaultVoiceSampleForLang, effectivePreviewLang } from "../lib/voiceSamples";
+import {
+  OmniVoiceAttrPicker,
+  TtsExpertOptionsPanel,
+} from "../components/TtsExpertOptionsPanel";
 import type {
   AnchorGenResult,
   CachedVoicePreviewEntry,
@@ -36,10 +44,25 @@ import type {
   PdfReconvertSummary,
   ProjectDetailsDto,
   ProjectMarkdownDto,
+  SeamlessJoinOptions,
   StudioChunkDto,
+  TtsExpertParams,
+  TtsModelProfile,
+  VideoMuxResult,
   VoicePresetOption,
   VoicePreviewResult,
 } from "../types/ipc";
+
+const DEFAULT_SEAMLESS_JOIN: SeamlessJoinOptions = {
+  trim_silence: true,
+  trim_threshold_db: -42,
+  trim_keep_pad_ms: 30,
+  sentence_gap_ms: 280,
+  paragraph_gap_ms: 650,
+  crossfade_ms: 12,
+  comfort_noise_dbfs: -68,
+  target_lufs: -18,
+};
 
 const VOICE_STYLE_PRESETS: Array<{ label: string; prompt: string }> = [
   {
@@ -131,6 +154,9 @@ export function WizardPage() {
   const [presetDrafts, setPresetDrafts] = useState<Record<string, string>>({});
   const [selectedTtsModelId, setSelectedTtsModelId] = useState<string>("");
   const [activeTtsPresets, setActiveTtsPresets] = useState<VoicePresetOption[]>([]);
+  const [activeTtsProfile, setActiveTtsProfile] = useState<TtsModelProfile | null>(null);
+  const [activeTtsExpertParams, setActiveTtsExpertParams] = useState<TtsExpertParams>({});
+  const [savingTtsExpert, setSavingTtsExpert] = useState<boolean>(false);
   const [cachedModelPreviews, setCachedModelPreviews] = useState<CachedVoicePreviewEntry[]>([]);
   const [previewBusyKey, setPreviewBusyKey] = useState<string | null>(null);
   const [globalVoices, setGlobalVoices] = useState<GlobalVoiceDto[]>([]);
@@ -143,6 +169,17 @@ export function WizardPage() {
   const [pdfDpi, setPdfDpi] = useState<number>(150);
   const [pdfIncludeImg, setPdfIncludeImg] = useState<boolean>(true);
   const [pdfReconverting, setPdfReconverting] = useState<boolean>(false);
+  // Step 5 Seamless-Join 마스터링 & 기타 기능(영상에 나레이션 합치기) 상태
+  const [seamlessOpts, setSeamlessOpts] = useState<SeamlessJoinOptions>(DEFAULT_SEAMLESS_JOIN);
+  const [showSeamlessPanel, setShowSeamlessPanel] = useState<boolean>(false);
+  const [showVideoMuxPanel, setShowVideoMuxPanel] = useState<boolean>(false);
+  const [muxVideoPath, setMuxVideoPath] = useState<string>("");
+  const [muxKeepOrigAudio, setMuxKeepOrigAudio] = useState<boolean>(false);
+  const [muxOrigVolume, setMuxOrigVolume] = useState<number>(0.18);
+  const [muxEmbedSrt, setMuxEmbedSrt] = useState<boolean>(true);
+  const [muxTrimShortest, setMuxTrimShortest] = useState<boolean>(false);
+  const [muxBusy, setMuxBusy] = useState<boolean>(false);
+  const [muxResult, setMuxResult] = useState<VideoMuxResult | null>(null);
 
   const listParentRef = useRef<HTMLDivElement | null>(null);
   const rowVirtualizer = useVirtualizer({
@@ -174,6 +211,10 @@ export function WizardPage() {
         setVerbatimUncensored(dto.verbatim_uncensored);
       })
       .catch(() => {});
+    ipc<SeamlessJoinOptions>("get_project_seamless_join_options", { projectId: activePid })
+      .then(setSeamlessOpts)
+      .catch(() => setSeamlessOpts(DEFAULT_SEAMLESS_JOIN));
+    setMuxResult(null);
   }, [activePid]);
 
   useEffect(() => {
@@ -198,6 +239,8 @@ export function WizardPage() {
     if (installedTtsModels.length === 0) {
       setSelectedTtsModelId("");
       setActiveTtsPresets([]);
+      setActiveTtsProfile(null);
+      setActiveTtsExpertParams({});
       setCachedModelPreviews([]);
       return;
     }
@@ -213,12 +256,23 @@ export function WizardPage() {
   useEffect(() => {
     if (!selectedTtsModelId) {
       setActiveTtsPresets([]);
+      setActiveTtsProfile(null);
+      setActiveTtsExpertParams({});
       setCachedModelPreviews([]);
       return;
     }
-    ipc<VoicePresetOption[]>("get_tts_model_voice_presets", { modelId: selectedTtsModelId })
-      .then(setActiveTtsPresets)
-      .catch(() => setActiveTtsPresets([]));
+    ipc<TtsModelProfile>("get_tts_model_profile", { modelId: selectedTtsModelId })
+      .then((prof) => {
+        setActiveTtsProfile(prof);
+        setActiveTtsPresets(prof.presets);
+      })
+      .catch(() => {
+        setActiveTtsProfile(null);
+        setActiveTtsPresets([]);
+      });
+    ipc<TtsExpertParams>("get_tts_model_expert_params", { modelId: selectedTtsModelId })
+      .then(setActiveTtsExpertParams)
+      .catch(() => setActiveTtsExpertParams({}));
     if (isTauriEnv()) {
       ipc<CachedVoicePreviewEntry[]>("list_voice_preview_cache", {
         modelId: selectedTtsModelId,
@@ -404,6 +458,43 @@ export function WizardPage() {
     }
   };
 
+  const handleSaveActiveTtsExpertParams = async () => {
+    if (!selectedTtsModel) return;
+    setSavingTtsExpert(true);
+    try {
+      const saved = await ipc<TtsExpertParams>("set_tts_model_expert_params", {
+        modelId: selectedTtsModel.model_id,
+        params: activeTtsExpertParams,
+      });
+      setActiveTtsExpertParams(saved);
+      showToast(
+        "pass",
+        `'${selectedTtsModel.display_name}' 전문가 옵션을 저장했습니다. 전체 오디오북 제작에도 적용됩니다.`
+      );
+    } catch (e) {
+      showToast("error", String(e));
+    } finally {
+      setSavingTtsExpert(false);
+    }
+  };
+
+  const handleResetActiveTtsExpertParams = async () => {
+    if (!selectedTtsModel) return;
+    setSavingTtsExpert(true);
+    try {
+      const reset = await ipc<TtsExpertParams>("set_tts_model_expert_params", {
+        modelId: selectedTtsModel.model_id,
+        params: null,
+      });
+      setActiveTtsExpertParams(reset);
+      showToast("info", `'${selectedTtsModel.display_name}' 옵션을 기본값으로 복원했습니다.`);
+    } catch (e) {
+      showToast("error", String(e));
+    } finally {
+      setSavingTtsExpert(false);
+    }
+  };
+
   const handleGenerateAnchor = async (
     canonicalId: string,
     defaultPrompt: string,
@@ -421,6 +512,7 @@ export function WizardPage() {
         modelId: opts?.modelId ?? (selectedTtsModel?.model_id || null),
         presetSlot: presetSlot || null,
         seed: opts?.seed ?? null,
+        expertParams: activeTtsExpertParams,
       });
       await reloadDetails();
       const audioUrl = await resolvePlayableAudioUrl(res.anchor_wav_path, res.audio_data_url);
@@ -462,7 +554,7 @@ export function WizardPage() {
         url: audioUrl,
         label: `등록된 참조 목소리 (${res.engine_used})`,
       });
-      showToast("pass", "사용자 WAV를 기준 목소리로 등록했습니다. Qwen3-TTS 0.6B Base로 복제 낭독할 수 있습니다.");
+      showToast("pass", "사용자 WAV를 기준 목소리로 등록했습니다. 복제 지원 AI 모델로 일관되게 낭독합니다.");
     } catch (e) {
       showToast("error", String(e));
     } finally {
@@ -556,6 +648,7 @@ export function WizardPage() {
           seed: 42,
           speedRate: 1.0,
           forceRegenerate: false,
+          expertParams: activeTtsExpertParams,
         });
         ipc<CachedVoicePreviewEntry[]>("list_voice_preview_cache", {
           modelId: selectedTtsModel.model_id,
@@ -622,6 +715,71 @@ export function WizardPage() {
       showToast("pass", "해당 문장을 새로 녹음했습니다. 수정 전(A)/수정 후(B)를 비교해 보세요!");
     } catch (e) {
       showToast("error", String(e));
+    }
+  };
+
+  const handleUpdateSeamlessOpts = (patch: Partial<SeamlessJoinOptions>) => {
+    const next = { ...seamlessOpts, ...patch };
+    setSeamlessOpts(next);
+    ipc<SeamlessJoinOptions>("set_project_seamless_join_options", {
+      projectId,
+      options: next,
+    }).catch(() => {});
+  };
+
+  const handleResetSeamlessOpts = async () => {
+    try {
+      const reset = await ipc<SeamlessJoinOptions>("set_project_seamless_join_options", {
+        projectId,
+        options: null,
+      });
+      setSeamlessOpts(reset);
+      showToast("info", "오디오북 이음새 마스터링을 기본값으로 복원했습니다.");
+    } catch (e) {
+      showToast("error", String(e));
+    }
+  };
+
+  const handlePickMuxVideo = async () => {
+    if (!isTauriEnv()) return;
+    const selected = await open({
+      multiple: false,
+      filters: [{ name: "영상 파일", extensions: ["mp4", "mkv", "mov", "webm"] }],
+    });
+    if (selected && !Array.isArray(selected)) {
+      setMuxVideoPath(selected);
+      setMuxResult(null);
+    }
+  };
+
+  const handleMuxNarrationToVideo = async () => {
+    if (!muxVideoPath.trim()) {
+      showToast("warn", "먼저 나레이션을 합칠 영상 파일(MP4/MKV/MOV/WEBM)을 선택해 주세요.");
+      return;
+    }
+    setMuxBusy(true);
+    try {
+      const res = await ipc<VideoMuxResult>("mux_project_narration_to_video", {
+        projectId,
+        options: {
+          video_path: muxVideoPath,
+          output_path: null,
+          keep_original_audio: muxKeepOrigAudio,
+          original_audio_volume: muxOrigVolume,
+          narration_volume: 1.0,
+          embed_subtitles_srt: muxEmbedSrt,
+          trim_to_shortest: muxTrimShortest,
+        },
+      });
+      setMuxResult(res);
+      showToast(
+        "pass",
+        `영상 합치기 완료 (${(res.size_bytes / 1e6).toFixed(1)} MB · ${(res.elapsed_ms / 1000).toFixed(1)}초)`
+      );
+    } catch (e) {
+      showToast("error", String(e));
+    } finally {
+      setMuxBusy(false);
     }
   };
 
@@ -1185,35 +1343,55 @@ export function WizardPage() {
                 </button>
               </div>
             ) : (
-              <div className="p-4 rounded-2xl bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] flex flex-wrap items-center justify-between gap-3">
-                <div className="space-y-0.5 min-w-[220px]">
-                  <div className="text-xs font-bold flex items-center gap-1.5">
-                    <Sparkles className="w-4 h-4 text-[var(--color-accent-500)]" />
-                    현재 사용할 목소리 AI 모델 (설치됨 {installedTtsModels.length}종)
+              <div className="space-y-3">
+                <div className="p-4 rounded-2xl bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] flex flex-wrap items-center justify-between gap-3">
+                  <div className="space-y-0.5 min-w-[220px]">
+                    <div className="text-xs font-bold flex items-center gap-1.5">
+                      <Sparkles className="w-4 h-4 text-[var(--color-accent-500)]" />
+                      현재 사용할 목소리 AI 모델 (설치됨 {installedTtsModels.length}종)
+                    </div>
+                    <p className="text-[11px] text-[var(--color-text-secondary)]">
+                      {selectedTtsModel?.backend === "crispasr_supertonic"
+                        ? "Supertonic 3: 아래 각 캐릭터 카드에서 10명의 내장 성우(F1~F5 여성 · M1~M5 남성)를 직접 골라 바꿀 수 있습니다."
+                        : selectedTtsModel?.backend === "crispasr_qwen3_customvoice"
+                        ? "Qwen3-TTS CustomVoice: 한국어 Sohee 포함 9명의 내장 성우와 감정 지시를 조합할 수 있습니다."
+                        : selectedTtsModel?.backend === "crispasr_qwen3_voicedesign"
+                        ? "Qwen3-TTS VoiceDesign: 목소리 묘사 문장과 [🎲 다른 음색 뽑기]로 원하는 음색을 무제한 창조합니다."
+                        : selectedTtsModel?.backend?.includes("cosyvoice3")
+                        ? "CosyVoice 3 RL: 한국어(FLEURS-KO) 등 8종 내장 성우를 바로 쓰거나 [샘플 WAV 등록]으로 3~10초 목소리 복제가 가능합니다."
+                        : selectedTtsModel?.backend === "crispasr_voxcpm2"
+                        ? "VoxCPM2 48kHz: 초고음질 48kHz 제로샷 낭독 또는 [샘플 WAV 등록]으로 30개 언어 자연스러운 복제를 지원합니다."
+                        : selectedTtsModel?.backend === "crispasr_chatterbox"
+                        ? "Chatterbox Multilingual v3: 23개 언어 감정 표현 특화 — 아래 [모델별 전문가 옵션]에서 감정 과장(Exaggeration)과 CFG를 조절하세요."
+                        : selectedTtsModel?.backend === "crispasr_omnivoice"
+                        ? "OmniVoice 0.6B: 600+ 언어 · 아래 성별/연령/음높이 조합 또는 [샘플 WAV 등록]으로 음색을 만듭니다 (비상업용 CC-BY-NC)."
+                        : selectedTtsModel?.supports_cloning
+                        ? "Qwen3-TTS 0.6B Base: [샘플 WAV 등록]이나 VoiceDesign으로 만든 기준 목소리를 그대로 복제해 낭독합니다."
+                        : "선택한 로컬 AI 목소리 모델로 기준 음성을 생성합니다."}
+                    </p>
                   </div>
-                  <p className="text-[11px] text-[var(--color-text-secondary)]">
-                    {selectedTtsModel?.backend === "crispasr_supertonic"
-                      ? "Supertonic 3: 아래 각 캐릭터 카드에서 10명의 내장 성우(F1~F5 여성 · M1~M5 남성)를 직접 골라 바꿀 수 있습니다."
-                      : selectedTtsModel?.backend === "crispasr_qwen3_customvoice"
-                      ? "Qwen3-TTS CustomVoice: 한국어 Sohee 포함 9명의 내장 성우와 감정 지시를 조합할 수 있습니다."
-                      : selectedTtsModel?.supports_voice_design
-                      ? "Qwen3-TTS VoiceDesign: 목소리 묘사 문장과 [🎲 다른 음색 다시 뽑기]로 원하는 음색을 무제한 창조합니다."
-                      : selectedTtsModel?.supports_cloning
-                      ? "Qwen3-TTS 0.6B Base: [샘플 WAV 등록]이나 VoiceDesign으로 만든 기준 목소리를 그대로 복제해 낭독합니다."
-                      : "선택한 로컬 AI 목소리 모델로 기준 음성을 생성합니다."}
-                  </p>
+                  <select
+                    value={selectedTtsModel?.model_id ?? ""}
+                    onChange={(e) => handleSwitchActiveTtsModel(e.target.value)}
+                    className="px-3 py-2 rounded-xl bg-[var(--color-bg-elevated)] border border-[var(--color-border-strong)] text-xs font-bold min-w-[280px]"
+                  >
+                    {installedTtsModels.map((m) => (
+                      <option key={m.model_id} value={m.model_id} className="bg-[#1A1C21]">
+                        {m.display_name}
+                      </option>
+                    ))}
+                  </select>
                 </div>
-                <select
-                  value={selectedTtsModel?.model_id ?? ""}
-                  onChange={(e) => handleSwitchActiveTtsModel(e.target.value)}
-                  className="px-3 py-2 rounded-xl bg-[var(--color-bg-elevated)] border border-[var(--color-border-strong)] text-xs font-bold min-w-[280px]"
-                >
-                  {installedTtsModels.map((m) => (
-                    <option key={m.model_id} value={m.model_id} className="bg-[#1A1C21]">
-                      {m.display_name}
-                    </option>
-                  ))}
-                </select>
+
+                {/* 모델 아키텍처별 전문가 옵션 (접힘 기본 · 오디오북 최적 기본값 운영) */}
+                <TtsExpertOptionsPanel
+                  profile={activeTtsProfile}
+                  params={activeTtsExpertParams}
+                  onChange={setActiveTtsExpertParams}
+                  onSave={handleSaveActiveTtsExpertParams}
+                  onReset={handleResetActiveTtsExpertParams}
+                  saving={savingTtsExpert}
+                />
               </div>
             )}
 
@@ -1227,9 +1405,20 @@ export function WizardPage() {
                     : activeTtsPresets[0]?.id ?? "");
                 const isBusy = anchorBusyId === ch.canonical_id;
                 const hasPresetPicker = activeTtsPresets.length > 0;
-                const isVoiceDesign = Boolean(selectedTtsModel?.supports_voice_design);
+                const isVoiceDesign = selectedTtsModel?.backend === "crispasr_qwen3_voicedesign";
+                const isOmniVoice = Boolean(activeTtsProfile?.omnivoice_vocab);
                 const isCustomVoice = selectedTtsModel?.backend === "crispasr_qwen3_customvoice";
-                const isCloneBase = Boolean(selectedTtsModel?.supports_cloning);
+                const supportsFreeform = activeTtsProfile
+                  ? activeTtsProfile.supports_freeform_instruct
+                  : isVoiceDesign || isCustomVoice;
+                const supportsWavClone = activeTtsProfile
+                  ? activeTtsProfile.supports_wav_cloning
+                  : Boolean(selectedTtsModel?.supports_cloning);
+                const supportsSeedReroll =
+                  isVoiceDesign ||
+                  isOmniVoice ||
+                  selectedTtsModel?.backend === "crispasr_voxcpm2" ||
+                  selectedTtsModel?.backend === "crispasr_chatterbox";
 
                 return (
                   <div
@@ -1254,7 +1443,7 @@ export function WizardPage() {
                       </span>
                     </div>
 
-                    {/* 1) 내장 성우 프리셋 선택기 (Supertonic 3 10성우 / Qwen3 CustomVoice 9성우 / Kokoro) + 공유 캐시 즉시 미리듣기 */}
+                    {/* 1) 내장 성우 프리셋 선택기 (Supertonic 3 / Qwen3 CustomVoice / CosyVoice 3 / Kokoro) + 공유 캐시 즉시 미리듣기 */}
                     {hasPresetPicker && (() => {
                       const cachedPreset = findCachedPresetSample(currentPreset);
                       const isQuickPreviewBusy = previewBusyKey === `${ch.canonical_id}:${currentPreset}`;
@@ -1316,47 +1505,63 @@ export function WizardPage() {
                       );
                     })()}
 
-                    {/* 2) 목소리 묘사 입력 (VoiceDesign / CustomVoice 스타일 / Base 앵커 생성용) */}
-                    {(isVoiceDesign || isCustomVoice || isCloneBase || !hasPresetPicker) && (
-                      <div className="space-y-1.5">
-                        <div className="flex flex-wrap gap-1">
-                          {VOICE_STYLE_PRESETS.map((chip) => (
-                            <button
-                              key={chip.label}
-                              type="button"
-                              onClick={() =>
-                                setPromptDrafts((prev) => ({
-                                  ...prev,
-                                  [ch.canonical_id]: chip.prompt,
-                                }))
-                              }
-                              className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
-                                draftPrompt === chip.prompt
-                                  ? "bg-[var(--color-accent-500)] text-[#121316] border-[var(--color-accent-500)]"
-                                  : "bg-[var(--color-bg-elevated)] border-[var(--color-border-subtle)] text-[var(--color-text-secondary)]"
-                              }`}
-                            >
-                              {chip.label}
-                            </button>
-                          ))}
-                        </div>
-                        <input
-                          value={draftPrompt}
-                          onChange={(e) =>
-                            setPromptDrafts((prev) => ({
-                              ...prev,
-                              [ch.canonical_id]: e.target.value,
-                            }))
-                          }
-                          placeholder={
-                            isCustomVoice
-                              ? "선택 사항: 감정·톤 지시 (예: 차분하고 따뜻한 어조로)"
-                              : "목소리 분위기 묘사 (예: 차분하고 따뜻한 30대 여성 해설자)"
-                          }
-                          className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)] text-xs outline-none"
-                        />
-                      </div>
+                    {/* 2) OmniVoice 구조화 속성 조합기 */}
+                    {isOmniVoice && activeTtsProfile?.omnivoice_vocab && (
+                      <OmniVoiceAttrPicker
+                        compact
+                        vocab={activeTtsProfile.omnivoice_vocab}
+                        value={draftPrompt}
+                        onChange={(next) =>
+                          setPromptDrafts((prev) => ({
+                            ...prev,
+                            [ch.canonical_id]: next,
+                          }))
+                        }
+                      />
                     )}
+
+                    {/* 2b) 목소리 묘사 입력 (VoiceDesign / CustomVoice / Qwen3 0.6B Base 앵커 생성용) */}
+                    {!isOmniVoice &&
+                      (supportsFreeform || selectedTtsModel?.backend === "crispasr_qwen3_tts") && (
+                        <div className="space-y-1.5">
+                          <div className="flex flex-wrap gap-1">
+                            {VOICE_STYLE_PRESETS.map((chip) => (
+                              <button
+                                key={chip.label}
+                                type="button"
+                                onClick={() =>
+                                  setPromptDrafts((prev) => ({
+                                    ...prev,
+                                    [ch.canonical_id]: chip.prompt,
+                                  }))
+                                }
+                                className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
+                                  draftPrompt === chip.prompt
+                                    ? "bg-[var(--color-accent-500)] text-[#121316] border-[var(--color-accent-500)]"
+                                    : "bg-[var(--color-bg-elevated)] border-[var(--color-border-subtle)] text-[var(--color-text-secondary)]"
+                                }`}
+                              >
+                                {chip.label}
+                              </button>
+                            ))}
+                          </div>
+                          <input
+                            value={draftPrompt}
+                            onChange={(e) =>
+                              setPromptDrafts((prev) => ({
+                                ...prev,
+                                [ch.canonical_id]: e.target.value,
+                              }))
+                            }
+                            placeholder={
+                              isCustomVoice
+                                ? "선택 사항: 감정·톤 지시 (예: 차분하고 따뜻한 어조로)"
+                                : "목소리 분위기 묘사 (예: 차분하고 따뜻한 30대 여성 해설자)"
+                            }
+                            className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)] text-xs outline-none"
+                          />
+                        </div>
+                      )}
 
                     {/* 3) 성우 보관함에서 1클릭 적용 */}
                     {globalVoices.length > 0 && (
@@ -1399,7 +1604,7 @@ export function WizardPage() {
                           : "기준 목소리 생성·고정"}
                       </button>
 
-                      {isVoiceDesign && (
+                      {supportsSeedReroll && (
                         <button
                           disabled={isBusy}
                           onClick={() => {
@@ -1415,12 +1620,12 @@ export function WizardPage() {
                         </button>
                       )}
 
-                      {isCloneBase && (
+                      {supportsWavClone && (
                         <button
                           disabled={isBusy}
                           onClick={() => handleImportVoiceWav(ch.canonical_id)}
                           className="px-2.5 py-1.5 rounded-lg bg-[var(--color-bg-elevated)] hover:bg-[var(--color-border-subtle)] text-xs font-semibold flex items-center gap-1 disabled:opacity-50"
-                          title="내 PC의 3~10초 WAV 파일을 등록해 Qwen3-TTS 0.6B로 복제합니다"
+                          title="내 PC의 3~10초 WAV 파일을 등록해 선택된 복제 모델(Qwen3/VoxCPM2/CosyVoice3/OmniVoice)로 복제합니다"
                         >
                           <FolderOpen className="w-3.5 h-3.5 text-[var(--color-accent-500)]" /> 샘플 WAV 등록
                         </button>
@@ -1765,6 +1970,178 @@ export function WizardPage() {
                   ))}
                 </div>
 
+                {/* 오디오북 이음새 마스터링 (Seamless-Join · 무음 트리밍 & 호흡 간격 — 기본 ON) */}
+                {!isSubtitleNarration && (
+                  <div className="rounded-xl bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)] overflow-hidden">
+                    <button
+                      type="button"
+                      onClick={() => setShowSeamlessPanel((v) => !v)}
+                      className="w-full px-3 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-[var(--color-bg-surface)]/40"
+                    >
+                      <div className="flex items-center gap-1.5 text-xs font-bold">
+                        {showSeamlessPanel ? (
+                          <ChevronDown className="w-3.5 h-3.5 text-[var(--color-accent-500)]" />
+                        ) : (
+                          <ChevronRight className="w-3.5 h-3.5 text-[var(--color-text-muted)]" />
+                        )}
+                        <SlidersHorizontal className="w-3.5 h-3.5 text-[var(--color-accent-500)]" />
+                        <span>오디오북 이음새 마스터링</span>
+                      </div>
+                      <span className="text-[10px] font-mono text-[var(--color-status-pass)]">
+                        {seamlessOpts.trim_silence ? "무음정리 ON" : "무음정리 OFF"} ·{" "}
+                        {seamlessOpts.sentence_gap_ms}/{seamlessOpts.paragraph_gap_ms}ms ·{" "}
+                        {seamlessOpts.target_lufs}LUFS
+                      </span>
+                    </button>
+
+                    {showSeamlessPanel && (
+                      <div className="px-3 pb-3 pt-2 border-t border-[var(--color-border-subtle)] space-y-2.5 text-xs">
+                        <label className="flex items-center justify-between gap-2">
+                          <span className="font-semibold">문장 앞뒤 무음 자동 트리밍</span>
+                          <input
+                            type="checkbox"
+                            checked={seamlessOpts.trim_silence}
+                            onChange={(e) =>
+                              handleUpdateSeamlessOpts({ trim_silence: e.target.checked })
+                            }
+                          />
+                        </label>
+
+                        <div className="grid grid-cols-2 gap-2">
+                          <label className="space-y-1">
+                            <div className="flex justify-between text-[11px] text-[var(--color-text-secondary)]">
+                              <span>문장 간 호흡</span>
+                              <span className="font-mono">{seamlessOpts.sentence_gap_ms}ms</span>
+                            </div>
+                            <input
+                              type="range"
+                              min={0}
+                              max={1200}
+                              step={20}
+                              value={seamlessOpts.sentence_gap_ms}
+                              onChange={(e) =>
+                                handleUpdateSeamlessOpts({
+                                  sentence_gap_ms: Number(e.target.value),
+                                })
+                              }
+                              className="w-full accent-[var(--color-accent-500)]"
+                            />
+                          </label>
+
+                          <label className="space-y-1">
+                            <div className="flex justify-between text-[11px] text-[var(--color-text-secondary)]">
+                              <span>문단·화자 전환</span>
+                              <span className="font-mono">{seamlessOpts.paragraph_gap_ms}ms</span>
+                            </div>
+                            <input
+                              type="range"
+                              min={100}
+                              max={2000}
+                              step={50}
+                              value={seamlessOpts.paragraph_gap_ms}
+                              onChange={(e) =>
+                                handleUpdateSeamlessOpts({
+                                  paragraph_gap_ms: Number(e.target.value),
+                                })
+                              }
+                              className="w-full accent-[var(--color-accent-500)]"
+                            />
+                          </label>
+
+                          <label className="space-y-1">
+                            <div className="flex justify-between text-[11px] text-[var(--color-text-secondary)]">
+                              <span>경계 페이드</span>
+                              <span className="font-mono">{seamlessOpts.crossfade_ms}ms</span>
+                            </div>
+                            <input
+                              type="range"
+                              min={0}
+                              max={60}
+                              step={2}
+                              value={seamlessOpts.crossfade_ms}
+                              onChange={(e) =>
+                                handleUpdateSeamlessOpts({ crossfade_ms: Number(e.target.value) })
+                              }
+                              className="w-full accent-[var(--color-accent-500)]"
+                            />
+                          </label>
+
+                          <label className="space-y-1">
+                            <div className="flex justify-between text-[11px] text-[var(--color-text-secondary)]">
+                              <span>목표 음량 (LUFS)</span>
+                              <span className="font-mono">{seamlessOpts.target_lufs}</span>
+                            </div>
+                            <input
+                              type="range"
+                              min={-23}
+                              max={-14}
+                              step={1}
+                              value={seamlessOpts.target_lufs}
+                              onChange={(e) =>
+                                handleUpdateSeamlessOpts({ target_lufs: Number(e.target.value) })
+                              }
+                              className="w-full accent-[var(--color-accent-500)]"
+                            />
+                          </label>
+                        </div>
+
+                        {seamlessOpts.trim_silence && (
+                          <div className="grid grid-cols-2 gap-2">
+                            <label className="space-y-1">
+                              <div className="flex justify-between text-[11px] text-[var(--color-text-secondary)]">
+                                <span>무음 감지 임계</span>
+                                <span className="font-mono">{seamlessOpts.trim_threshold_db}dB</span>
+                              </div>
+                              <input
+                                type="range"
+                                min={-55}
+                                max={-28}
+                                step={1}
+                                value={seamlessOpts.trim_threshold_db}
+                                onChange={(e) =>
+                                  handleUpdateSeamlessOpts({
+                                    trim_threshold_db: Number(e.target.value),
+                                  })
+                                }
+                                className="w-full accent-[var(--color-accent-500)]"
+                              />
+                            </label>
+                            <label className="space-y-1">
+                              <div className="flex justify-between text-[11px] text-[var(--color-text-secondary)]">
+                                <span>앞뒤 여유 보존</span>
+                                <span className="font-mono">{seamlessOpts.trim_keep_pad_ms}ms</span>
+                              </div>
+                              <input
+                                type="range"
+                                min={10}
+                                max={100}
+                                step={5}
+                                value={seamlessOpts.trim_keep_pad_ms}
+                                onChange={(e) =>
+                                  handleUpdateSeamlessOpts({
+                                    trim_keep_pad_ms: Number(e.target.value),
+                                  })
+                                }
+                                className="w-full accent-[var(--color-accent-500)]"
+                              />
+                            </label>
+                          </div>
+                        )}
+
+                        <div className="flex justify-end">
+                          <button
+                            type="button"
+                            onClick={handleResetSeamlessOpts}
+                            className="px-2 py-1 rounded-lg bg-[var(--color-bg-surface)] border border-[var(--color-border-strong)] text-[11px] flex items-center gap-1"
+                          >
+                            <RotateCcw className="w-3 h-3" /> 오디오북 기본값 복원
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 <label className="flex items-center gap-2 text-xs text-[var(--color-text-secondary)]">
                   <input
                     type="checkbox"
@@ -1773,24 +2150,161 @@ export function WizardPage() {
                   />
                   저장 완료 후 사용하지 않는 임시 WAV 자동 정리 (스냅샷 보호)
                 </label>
-              </div>
 
-              <div className="space-y-3">
-                <button
-                  onClick={handleExport}
-                  className="w-full py-3 rounded-xl bg-[var(--color-accent-500)] hover:bg-[var(--color-accent-600)] text-[#121316] font-extrabold text-sm flex items-center justify-center gap-2"
-                >
-                  <Download className="w-4 h-4" /> 오디오북 저장하기
-                </button>
-                {lastExportPath && (
+                <div className="space-y-2">
                   <button
-                    onClick={() => ipc("reveal_in_windows_explorer", { filePath: lastExportPath })}
-                    className="w-full py-2 rounded-xl bg-[var(--color-bg-elevated)] border border-[var(--color-border-strong)] text-xs font-semibold flex items-center justify-center gap-1.5"
+                    onClick={handleExport}
+                    className="w-full py-3 rounded-xl bg-[var(--color-accent-500)] hover:bg-[var(--color-accent-600)] text-[#121316] font-extrabold text-sm flex items-center justify-center gap-2"
                   >
-                    <FolderSearch className="w-4 h-4 text-[var(--color-accent-500)]" />
-                    파일 탐색기에서 바로 보기
+                    <Download className="w-4 h-4" /> 오디오북 저장하기
                   </button>
-                )}
+                  {lastExportPath && (
+                    <button
+                      onClick={() => ipc("reveal_in_windows_explorer", { filePath: lastExportPath })}
+                      className="w-full py-2 rounded-xl bg-[var(--color-bg-elevated)] border border-[var(--color-border-strong)] text-xs font-semibold flex items-center justify-center gap-1.5"
+                    >
+                      <FolderSearch className="w-4 h-4 text-[var(--color-accent-500)]" />
+                      오디오북 파일 탐색기에서 보기
+                    </button>
+                  )}
+                </div>
+
+                {/* 기타 기능: 완성된 나레이션을 영상(MP4/MKV/MOV/WEBM)에 무손실 비디오 복사로 합치기 */}
+                <div className="pt-3 border-t border-[var(--color-border-subtle)]">
+                  <div className="rounded-xl bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)] overflow-hidden">
+                    <button
+                      type="button"
+                      onClick={() => setShowVideoMuxPanel((v) => !v)}
+                      className="w-full px-3 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-[var(--color-bg-surface)]/40"
+                    >
+                      <div className="flex items-center gap-1.5 text-xs font-bold">
+                        {showVideoMuxPanel ? (
+                          <ChevronDown className="w-3.5 h-3.5 text-[var(--color-accent-500)]" />
+                        ) : (
+                          <ChevronRight className="w-3.5 h-3.5 text-[var(--color-text-muted)]" />
+                        )}
+                        <Film className="w-3.5 h-3.5 text-[var(--color-status-info)]" />
+                        <span>기타 기능 · 완성된 나레이션을 영상에 합치기</span>
+                      </div>
+                      <span className="text-[10px] text-[var(--color-text-muted)]">MP4 · MKV</span>
+                    </button>
+
+                    {showVideoMuxPanel && (
+                      <div className="px-3 pb-3 pt-2 border-t border-[var(--color-border-subtle)] space-y-2.5 text-xs">
+                        <p className="text-[11px] text-[var(--color-text-secondary)]">
+                          영상 화질 저하 없이(<code>-c:v copy</code> 무손실 고속 복사) 완성된 나레이션과 SRT 자막을 바로 입힙니다.
+                        </p>
+
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={handlePickMuxVideo}
+                            className="px-2.5 py-1.5 rounded-lg bg-[var(--color-bg-surface)] border border-[var(--color-border-strong)] text-xs font-semibold flex items-center gap-1 shrink-0"
+                          >
+                            <FolderOpen className="w-3.5 h-3.5 text-[var(--color-accent-500)]" />
+                            원본 영상 선택
+                          </button>
+                          <div className="text-[11px] font-mono text-[var(--color-text-secondary)] truncate flex-1">
+                            {muxVideoPath ? muxVideoPath.split(/[\\/]/).pop() : "선택된 영상 없음"}
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setMuxKeepOrigAudio(false)}
+                            className={`px-2 py-1.5 rounded-lg border text-[11px] font-bold ${
+                              !muxKeepOrigAudio
+                                ? "bg-[var(--color-accent-soft)] border-[var(--color-accent-500)] text-[var(--color-text-primary)]"
+                                : "bg-[var(--color-bg-surface)] border-[var(--color-border-subtle)] text-[var(--color-text-secondary)]"
+                            }`}
+                          >
+                            원본 소리 끄고 교체
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setMuxKeepOrigAudio(true)}
+                            className={`px-2 py-1.5 rounded-lg border text-[11px] font-bold ${
+                              muxKeepOrigAudio
+                                ? "bg-[var(--color-accent-soft)] border-[var(--color-accent-500)] text-[var(--color-text-primary)]"
+                                : "bg-[var(--color-bg-surface)] border-[var(--color-border-subtle)] text-[var(--color-text-secondary)]"
+                            }`}
+                          >
+                            원본 배경음과 믹싱
+                          </button>
+                        </div>
+
+                        {muxKeepOrigAudio && (
+                          <label className="block space-y-1">
+                            <div className="flex justify-between text-[11px] text-[var(--color-text-secondary)]">
+                              <span>원본 영상 음량 (덕킹)</span>
+                              <span className="font-mono">{Math.round(muxOrigVolume * 100)}%</span>
+                            </div>
+                            <input
+                              type="range"
+                              min={0.05}
+                              max={0.8}
+                              step={0.05}
+                              value={muxOrigVolume}
+                              onChange={(e) => setMuxOrigVolume(Number(e.target.value))}
+                              className="w-full accent-[var(--color-accent-500)]"
+                            />
+                          </label>
+                        )}
+
+                        <div className="flex flex-wrap gap-3 text-[11px] text-[var(--color-text-secondary)]">
+                          <label className="flex items-center gap-1.5">
+                            <input
+                              type="checkbox"
+                              checked={muxEmbedSrt}
+                              onChange={(e) => setMuxEmbedSrt(e.target.checked)}
+                            />
+                            SRT 자막 트랙 포함
+                          </label>
+                          <label className="flex items-center gap-1.5">
+                            <input
+                              type="checkbox"
+                              checked={muxTrimShortest}
+                              onChange={(e) => setMuxTrimShortest(e.target.checked)}
+                            />
+                            짧은 쪽 길이에 맞추기
+                          </label>
+                        </div>
+
+                        <button
+                          type="button"
+                          disabled={muxBusy || !muxVideoPath}
+                          onClick={handleMuxNarrationToVideo}
+                          className="w-full py-2 rounded-lg bg-[var(--color-status-info)] text-[#121316] font-extrabold text-xs flex items-center justify-center gap-1.5 disabled:opacity-40"
+                        >
+                          <Film className="w-3.5 h-3.5" />
+                          {muxBusy ? "영상에 나레이션 합치는 중..." : "영상에 나레이션 합치기"}
+                        </button>
+
+                        {muxResult && (
+                          <div className="p-2 rounded-lg bg-[var(--color-status-pass)]/10 border border-[var(--color-status-pass)]/30 space-y-1.5">
+                            <div className="text-[11px] font-semibold text-[var(--color-status-pass)] truncate">
+                              ✓ 완료: {muxResult.output_path.split(/[\\/]/).pop()} (
+                              {(muxResult.size_bytes / 1e6).toFixed(1)} MB)
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                ipc("reveal_in_windows_explorer", {
+                                  filePath: muxResult.output_path,
+                                })
+                              }
+                              className="w-full py-1.5 rounded-lg bg-[var(--color-bg-surface)] border border-[var(--color-border-strong)] text-[11px] font-semibold flex items-center justify-center gap-1"
+                            >
+                              <FolderSearch className="w-3.5 h-3.5 text-[var(--color-accent-500)]" />
+                              완성된 영상 폴더 열기
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
               </div>
             </div>
           </div>

@@ -333,6 +333,62 @@ pub struct SubtitleCue {
     pub text: String,
 }
 
+/// 오디오북 문장·문단 이음새 제어 & 무음 트리밍 옵션 (기본값으로 자동 적용, 전문가 옵션에서 미세 조정 가능)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SeamlessJoinOptions {
+    pub trim_silence: bool,
+    pub trim_threshold_db: f32,
+    pub trim_keep_pad_ms: u32,
+    pub sentence_gap_ms: u32,
+    pub paragraph_gap_ms: u32,
+    pub crossfade_ms: f32,
+    pub comfort_noise_dbfs: f32,
+    pub target_lufs: f32,
+}
+
+impl Default for SeamlessJoinOptions {
+    fn default() -> Self {
+        Self {
+            trim_silence: true,
+            trim_threshold_db: -42.0,
+            trim_keep_pad_ms: 30,
+            sentence_gap_ms: 280,
+            paragraph_gap_ms: 650,
+            crossfade_ms: 12.0,
+            comfort_noise_dbfs: -68.0,
+            target_lufs: -18.0,
+        }
+    }
+}
+
+/// 문장별 효과적인 무음 간격 계산 (편집실에서 개별 수정한 공백은 존중, 기본값 300ms 문장은 Seamless-Join 설정 적용)
+pub fn resolve_seamless_pause_ms(
+    chunk: &StudioChunkDto,
+    next_chunk: Option<&StudioChunkDto>,
+    opts: &SeamlessJoinOptions,
+) -> u32 {
+    let raw = chunk.pause_after_ms.max(0) as u32;
+    let speaker_changed = next_chunk
+        .map(|n| n.speaker_id != chunk.speaker_id)
+        .unwrap_or(false);
+    // 장면 전환·긴 문단 공백(>=600ms) 또는 화자 전환 시 paragraph_gap_ms 적용
+    if raw >= 600 || speaker_changed {
+        if raw >= 900 {
+            raw
+        } else {
+            opts.paragraph_gap_ms
+        }
+    } else if raw == 0 {
+        0
+    } else if raw == 300 {
+        // 기본 파서 공백(300ms)은 사용자가 지정한 sentence_gap_ms를 따름
+        opts.sentence_gap_ms
+    } else {
+        // 사용자가 5단계 편집실에서 직접 바꾼 개별 공백은 그대로 존중
+        raw
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChapterBuildResult {
     pub chapter_idx: i32,
@@ -344,9 +400,32 @@ pub struct ChapterBuildResult {
 
 /// 챕터 집합 해시 산출 (변경 없는 챕터 0-WAV-Read 판단용)
 pub fn compute_chapter_aggregate_hash(chunks: &[StudioChunkDto]) -> String {
+    compute_chapter_aggregate_hash_with_opts(chunks, &SeamlessJoinOptions::default())
+}
+
+pub fn compute_chapter_aggregate_hash_with_opts(
+    chunks: &[StudioChunkDto],
+    opts: &SeamlessJoinOptions,
+) -> String {
     let mut h = Sha256::new();
+    h.update(
+        format!(
+            "sj:{}|{:.1}|{}|{}|{}|{:.1}|{:.1}|{:.1}\n",
+            opts.trim_silence,
+            opts.trim_threshold_db,
+            opts.trim_keep_pad_ms,
+            opts.sentence_gap_ms,
+            opts.paragraph_gap_ms,
+            opts.crossfade_ms,
+            opts.comfort_noise_dbfs,
+            opts.target_lufs
+        )
+        .as_bytes(),
+    );
     for c in chunks {
         h.update(c.chunk_id.as_bytes());
+        h.update(b"|");
+        h.update(c.speaker_id.as_bytes());
         h.update(b"|");
         h.update(c.display_text.as_bytes());
         h.update(b"|");
@@ -367,7 +446,7 @@ pub fn compute_chapter_aggregate_hash(chunks: &[StudioChunkDto]) -> String {
     hex::encode(h.finalize())
 }
 
-/// 0-WAV-Read 증분 챕터 빌드: 해시와 캐시 파일 일치 시 WAV 디스크 읽기 0회로 즉시 반환
+/// 0-WAV-Read 증분 챕터 빌드 (기본 Seamless-Join 적용)
 pub fn build_or_reuse_chapter_cache(
     conn: &Connection,
     cache_dir: &Path,
@@ -376,8 +455,29 @@ pub fn build_or_reuse_chapter_cache(
     chunks: &[StudioChunkDto],
     ffmpeg_bin: Option<&Path>,
 ) -> Result<ChapterBuildResult> {
+    build_or_reuse_chapter_cache_with_opts(
+        conn,
+        cache_dir,
+        chapter_idx,
+        chapter_title,
+        chunks,
+        ffmpeg_bin,
+        &SeamlessJoinOptions::default(),
+    )
+}
+
+/// 0-WAV-Read 증분 챕터 빌드 (Seamless-Join 무음 트리밍·문장/문단 간격·페이드 제어 포함)
+pub fn build_or_reuse_chapter_cache_with_opts(
+    conn: &Connection,
+    cache_dir: &Path,
+    chapter_idx: i32,
+    chapter_title: &str,
+    chunks: &[StudioChunkDto],
+    ffmpeg_bin: Option<&Path>,
+    opts: &SeamlessJoinOptions,
+) -> Result<ChapterBuildResult> {
     std::fs::create_dir_all(cache_dir)?;
-    let agg_hash = compute_chapter_aggregate_hash(chunks);
+    let agg_hash = compute_chapter_aggregate_hash_with_opts(chunks, opts);
 
     // 1. chapter_cache 조회 — 해시 일치 & 캐시 파일 존재 시 WAV 읽기 0회!
     let cached: Option<(String, String, i64, String)> = conn
@@ -407,6 +507,7 @@ pub fn build_or_reuse_chapter_cache(
     let has_sync_timestamps = chunks.iter().any(|c| c.sync_start_ms.is_some());
     let mut assembled: Vec<f32> = Vec::new();
     let mut cues: Vec<SubtitleCue> = Vec::new();
+    let fade_ms = opts.crossfade_ms.clamp(2.0, 60.0);
 
     if has_sync_timestamps {
         let synced_items: Vec<&StudioChunkDto> = chunks
@@ -419,7 +520,16 @@ pub fn build_or_reuse_chapter_cache(
             let Some(ref wp) = chunk.wav_path else { continue };
             let (raw, sr) = read_wav_f32_mono(Path::new(wp))?;
             let resampled = resample_mono(&raw, sr, INTERNAL_SAMPLE_RATE)?;
-            let mut pcm = trim_silence_f32(&resampled, INTERNAL_SAMPLE_RATE, -44.0, 25);
+            let mut pcm = if opts.trim_silence {
+                trim_silence_f32(
+                    &resampled,
+                    INTERNAL_SAMPLE_RATE,
+                    opts.trim_threshold_db.clamp(-60.0, -20.0),
+                    opts.trim_keep_pad_ms.clamp(5, 150),
+                )
+            } else {
+                resampled
+            };
 
             let start_ms = chunk.sync_start_ms.unwrap_or(max_end_ms as i64).max(0) as u64;
             let raw_end = chunk
@@ -456,7 +566,7 @@ pub fn build_or_reuse_chapter_cache(
             }
 
             apply_emotion_gain_and_limiter(&mut pcm, chunk.emotion);
-            apply_cosine_fade(&mut pcm, INTERNAL_SAMPLE_RATE, 8.0);
+            apply_cosine_fade(&mut pcm, INTERNAL_SAMPLE_RATE, fade_ms.min(12.0));
 
             let start_sample =
                 ((start_ms as f64 / 1000.0) * INTERNAL_SAMPLE_RATE as f64).round() as usize;
@@ -497,12 +607,22 @@ pub fn build_or_reuse_chapter_cache(
                 continue;
             }
             let (raw, sr) = read_wav_f32_mono(path)?;
-            let mut pcm = resample_mono(&raw, sr, INTERNAL_SAMPLE_RATE)?;
+            let resampled = resample_mono(&raw, sr, INTERNAL_SAMPLE_RATE)?;
+            let mut pcm = if opts.trim_silence {
+                trim_silence_f32(
+                    &resampled,
+                    INTERNAL_SAMPLE_RATE,
+                    opts.trim_threshold_db.clamp(-60.0, -20.0),
+                    opts.trim_keep_pad_ms.clamp(5, 150),
+                )
+            } else {
+                resampled
+            };
             apply_emotion_gain_and_limiter(&mut pcm, chunk.emotion);
             if chunk.is_monologue {
                 apply_monologue_filter(&mut pcm, INTERNAL_SAMPLE_RATE);
             }
-            apply_cosine_fade(&mut pcm, INTERNAL_SAMPLE_RATE, 10.0);
+            apply_cosine_fade(&mut pcm, INTERNAL_SAMPLE_RATE, fade_ms);
 
             let start_ms = cursor_ms;
             let dur_ms =
@@ -518,18 +638,27 @@ pub fn build_or_reuse_chapter_cache(
                 text: chunk.display_text.clone(),
             });
 
-            let pause_samples =
-                (INTERNAL_SAMPLE_RATE as usize * chunk.pause_after_ms.max(0) as usize) / 1000;
+            let next_chunk = chunks.get(idx + 1);
+            let pause_ms = resolve_seamless_pause_ms(chunk, next_chunk, opts);
+            let pause_samples = (INTERNAL_SAMPLE_RATE as usize * pause_ms as usize) / 1000;
             if pause_samples > 0 {
-                let noise =
-                    generate_comfort_noise(pause_samples, -68.0, (idx as u64 + 1) * 9973);
-                assembled.extend_from_slice(&noise);
-                cursor_ms += chunk.pause_after_ms.max(0) as u64;
+                if opts.comfort_noise_dbfs <= -90.0 {
+                    assembled.resize(assembled.len() + pause_samples, 0.0);
+                } else {
+                    let noise = generate_comfort_noise(
+                        pause_samples,
+                        opts.comfort_noise_dbfs.clamp(-85.0, -50.0),
+                        (idx as u64 + 1) * 9973,
+                    );
+                    assembled.extend_from_slice(&noise);
+                }
+                cursor_ms += pause_ms as u64;
             }
         }
     }
 
-    normalize_loudness_fallback(&mut assembled, -18.0, -1.5);
+    let eff_lufs = opts.target_lufs.clamp(-24.0, -12.0);
+    normalize_loudness_fallback(&mut assembled, eff_lufs, -1.5);
 
     let wav_out = cache_dir.join(format!("chapter_{:04}_{}.wav", chapter_idx, &agg_hash[..8]));
     let real_dur_ms = write_wav_f32_mono(&wav_out, &assembled, INTERNAL_SAMPLE_RATE)? as u64;
@@ -537,7 +666,9 @@ pub fn build_or_reuse_chapter_cache(
     // FFmpeg가 있으면 2-Pass 선형 loudnorm(>=10초) + AAC m4a 캐시 생성, 없으면 마스터링 WAV 캐시 유지
     let final_cache_path = if let Some(ff) = ffmpeg_bin.filter(|p| p.exists()) {
         let m4a_out = cache_dir.join(format!("chapter_{:04}_{}.m4a", chapter_idx, &agg_hash[..8]));
-        if encode_chapter_with_ffmpeg(ff, &wav_out, &m4a_out, real_dur_ms).is_ok() && m4a_out.exists() {
+        if encode_chapter_with_ffmpeg(ff, &wav_out, &m4a_out, real_dur_ms, eff_lufs).is_ok()
+            && m4a_out.exists()
+        {
             let _ = std::fs::remove_file(&wav_out);
             m4a_out
         } else {
@@ -592,11 +723,14 @@ fn encode_chapter_with_ffmpeg(
     wav_in: &Path,
     m4a_out: &Path,
     duration_ms: u64,
+    target_lufs: f32,
 ) -> Result<()> {
     let in_s = wav_in.to_string_lossy().to_string();
     let out_s = m4a_out.to_string_lossy().to_string();
+    let lufs_s = format!("{:.1}", target_lufs.clamp(-24.0, -12.0));
     // 10초 이상일 때 진정한 2-Pass 선형 loudnorm 적용, 10초 미만 단문은 이미 정규화된 WAV를 안전 인코딩
     if duration_ms >= 10_000 {
+        let p1_filter = format!("loudnorm=I={}:TP=-1.5:LRA=11:print_format=json", lufs_s);
         let p1 = run_hidden_cmd(
             ffmpeg,
             &[
@@ -605,7 +739,7 @@ fn encode_chapter_with_ffmpeg(
                 "-i",
                 &in_s,
                 "-af",
-                "loudnorm=I=-18:TP=-1.5:LRA=11:print_format=json",
+                &p1_filter,
                 "-f",
                 "null",
                 "-",
@@ -622,8 +756,8 @@ fn encode_chapter_with_ffmpeg(
                     let off = v["target_offset"].as_str().unwrap_or("0.0");
                     if !mi.contains("inf") {
                         let af = format!(
-                            "loudnorm=I=-18:TP=-1.5:LRA=11:measured_I={}:measured_TP={}:measured_LRA={}:measured_thresh={}:offset={}:linear=true",
-                            mi, mtp, mlra, mth, off
+                            "loudnorm=I={}:TP=-1.5:LRA=11:measured_I={}:measured_TP={}:measured_LRA={}:measured_thresh={}:offset={}:linear=true",
+                            lufs_s, mi, mtp, mlra, mth, off
                         );
                         let p2 = run_hidden_cmd(
                             ffmpeg,
@@ -803,17 +937,77 @@ pub fn export_project_audiobook(
         }
     }
 
-    // Fallback 또는 WAV/MP3/HTML 조립
-    for ch in chapters {
-        if ch.audio_path.extension().and_then(|s| s.to_str()) == Some("wav") {
-            let (s, sr) = read_wav_f32_mono(&ch.audio_path)?;
-            let r = resample_mono(&s, sr, INTERNAL_SAMPLE_RATE)?;
-            master_pcm.extend_from_slice(&r);
-        }
-    }
+    // Fallback 또는 WAV/MP3/HTML 조립 (.m4a 챕터도 FFmpeg concat으로 WAV 마스터로 변환)
     let wav_master = output_dir.join(format!("{}.wav", safe_title));
-    if !master_pcm.is_empty() {
-        write_wav_f32_mono(&wav_master, &master_pcm, INTERNAL_SAMPLE_RATE)?;
+    if all_m4a {
+        if let Some(ff) = ffmpeg_bin.filter(|p| p.exists()) {
+            let list_txt = output_dir.join(".vof_concat_wav.txt");
+            let mut list_body = String::new();
+            for ch in chapters {
+                let p = ch.audio_path.to_string_lossy().replace('\'', "'\\''");
+                list_body.push_str(&format!("file '{}'\n", p));
+            }
+            std::fs::write(&list_txt, list_body)?;
+            let sr_s = INTERNAL_SAMPLE_RATE.to_string();
+            let res = run_hidden_cmd(
+                ff,
+                &[
+                    "-hide_banner",
+                    "-y",
+                    "-f",
+                    "concat",
+                    "-safe",
+                    "0",
+                    "-i",
+                    &list_txt.to_string_lossy(),
+                    "-ar",
+                    &sr_s,
+                    "-ac",
+                    "1",
+                    &wav_master.to_string_lossy(),
+                ],
+            )?;
+            let _ = std::fs::remove_file(&list_txt);
+            if !res.status.success() {
+                bail!("FFmpeg 챕터 오디오 합본 생성 실패");
+            }
+        }
+    } else {
+        for ch in chapters {
+            if ch.audio_path.extension().and_then(|s| s.to_str()) == Some("wav") {
+                let (s, sr) = read_wav_f32_mono(&ch.audio_path)?;
+                let r = resample_mono(&s, sr, INTERNAL_SAMPLE_RATE)?;
+                master_pcm.extend_from_slice(&r);
+            } else if let Some(ff) = ffmpeg_bin.filter(|p| p.exists()) {
+                let tmp_w = output_dir.join(format!(".vof_ch_{}.wav", ch.chapter_idx));
+                let sr_s = INTERNAL_SAMPLE_RATE.to_string();
+                let res = run_hidden_cmd(
+                    ff,
+                    &[
+                        "-hide_banner",
+                        "-y",
+                        "-i",
+                        &ch.audio_path.to_string_lossy(),
+                        "-ar",
+                        &sr_s,
+                        "-ac",
+                        "1",
+                        &tmp_w.to_string_lossy(),
+                    ],
+                )?;
+                if res.status.success() && tmp_w.exists() {
+                    if let Ok((s, sr)) = read_wav_f32_mono(&tmp_w) {
+                        if let Ok(r) = resample_mono(&s, sr, INTERNAL_SAMPLE_RATE) {
+                            master_pcm.extend_from_slice(&r);
+                        }
+                    }
+                    let _ = std::fs::remove_file(&tmp_w);
+                }
+            }
+        }
+        if !master_pcm.is_empty() {
+            write_wav_f32_mono(&wav_master, &master_pcm, INTERNAL_SAMPLE_RATE)?;
+        }
     }
 
     match mode {
@@ -872,6 +1066,205 @@ pub fn export_project_audiobook(
             Ok(wav_master)
         }
     }
+}
+
+/// 기타 기능: 완성된 오디오북/자막 나레이션을 영상 파일(MP4/MKV/MOV/WEBM)에 무손실 영상 복사로 합치기
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VideoMuxOptions {
+    pub video_path: String,
+    pub output_path: Option<String>,
+    pub keep_original_audio: bool,
+    pub original_audio_volume: f32, // 0.0..1.0 (기본 0.18 = 원본 소리 18% 배경음)
+    pub narration_volume: f32,      // 0.2..2.0 (기본 1.0)
+    pub embed_subtitles_srt: bool,
+    pub trim_to_shortest: bool,
+}
+
+impl Default for VideoMuxOptions {
+    fn default() -> Self {
+        Self {
+            video_path: String::new(),
+            output_path: None,
+            keep_original_audio: false,
+            original_audio_volume: 0.18,
+            narration_volume: 1.0,
+            embed_subtitles_srt: true,
+            trim_to_shortest: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VideoMuxResult {
+    pub output_path: String,
+    pub size_bytes: u64,
+    pub elapsed_ms: u64,
+    pub mixed_original_audio: bool,
+    pub embedded_subtitles: bool,
+}
+
+fn probe_video_has_audio_track(ffmpeg: &Path, video_path: &Path) -> bool {
+    let v_s = video_path.to_string_lossy().to_string();
+    if let Ok(out) = run_hidden_cmd(ffmpeg, &["-hide_banner", "-i", &v_s]) {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return stderr.contains("Audio:");
+    }
+    false
+}
+
+/// 테스트 가능한 FFmpeg 영상-나레이션 합치기 인자 생성기 (영상 스트림은 -c:v copy 무손실 초고속 복사)
+pub fn build_video_mux_ffmpeg_args(
+    video_path: &Path,
+    narration_audio_path: &Path,
+    srt_path: Option<&Path>,
+    output_path: &Path,
+    opts: &VideoMuxOptions,
+    video_has_audio: bool,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-y".into(),
+        "-i".into(),
+        video_path.to_string_lossy().to_string(),
+        "-i".into(),
+        narration_audio_path.to_string_lossy().to_string(),
+    ];
+
+    let include_srt = opts.embed_subtitles_srt
+        && srt_path.map(|p| p.exists()).unwrap_or(false);
+    if include_srt {
+        if let Some(sp) = srt_path {
+            args.push("-i".into());
+            args.push(sp.to_string_lossy().to_string());
+        }
+    }
+
+    let mix_orig = opts.keep_original_audio && video_has_audio;
+    let orig_vol = opts.original_audio_volume.clamp(0.0, 1.0);
+    let narr_vol = opts.narration_volume.clamp(0.2, 2.0);
+
+    if mix_orig {
+        let dur_mode = if opts.trim_to_shortest { "shortest" } else { "longest" };
+        let fc = format!(
+            "[0:a:0]volume={:.3}[bg];[1:a:0]volume={:.3}[vo];[bg][vo]amix=inputs=2:duration={}:dropout_transition=2:normalize=0[aout]",
+            orig_vol, narr_vol, dur_mode
+        );
+        args.push("-filter_complex".into());
+        args.push(fc);
+        args.push("-map".into());
+        args.push("0:v:0".into());
+        args.push("-map".into());
+        args.push("[aout]".into());
+    } else {
+        args.push("-map".into());
+        args.push("0:v:0".into());
+        args.push("-map".into());
+        args.push("1:a:0".into());
+        if (narr_vol - 1.0).abs() > 0.01 {
+            args.push("-af".into());
+            args.push(format!("volume={:.3}", narr_vol));
+        }
+    }
+
+    if include_srt {
+        args.push("-map".into());
+        args.push("2:0".into());
+    }
+
+    let out_ext = output_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("mp4")
+        .to_lowercase();
+
+    // 영상 재인코딩 없이 무손실 초고속 복사
+    args.push("-c:v".into());
+    args.push("copy".into());
+
+    // 오디오 AAC 192k (MP4/MKV/MOV 범용 호환)
+    args.push("-c:a".into());
+    args.push("aac".into());
+    args.push("-b:a".into());
+    args.push("192k".into());
+
+    if include_srt {
+        args.push("-c:s".into());
+        args.push(if out_ext == "mkv" { "srt".into() } else { "mov_text".into() });
+        args.push("-metadata:s:s:0".into());
+        args.push("language=kor".into());
+    }
+
+    if opts.trim_to_shortest {
+        args.push("-shortest".into());
+    }
+    if out_ext == "mp4" || out_ext == "mov" {
+        args.push("-movflags".into());
+        args.push("+faststart".into());
+    }
+
+    args.push(output_path.to_string_lossy().to_string());
+    args
+}
+
+/// FFmpeg로 완성된 나레이션 오디오를 사용자 영상 파일에 합쳐 새 MP4/MKV 파일로 저장합니다.
+pub fn mux_narration_into_video(
+    ffmpeg_bin: &Path,
+    video_path: &Path,
+    narration_audio_path: &Path,
+    srt_path: Option<&Path>,
+    output_path: &Path,
+    opts: &VideoMuxOptions,
+) -> Result<VideoMuxResult> {
+    if !ffmpeg_bin.exists() {
+        bail!("FFmpeg 실행 파일을 찾을 수 없습니다.");
+    }
+    if !video_path.exists() {
+        bail!("원본 영상 파일을 찾을 수 없습니다: {}", video_path.display());
+    }
+    if !narration_audio_path.exists() {
+        bail!(
+            "합칠 나레이션 오디오 파일이 없습니다: {}",
+            narration_audio_path.display()
+        );
+    }
+    if let Some(parent) = output_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let t0 = std::time::Instant::now();
+    let video_has_audio = probe_video_has_audio_track(ffmpeg_bin, video_path);
+    let args = build_video_mux_ffmpeg_args(
+        video_path,
+        narration_audio_path,
+        srt_path,
+        output_path,
+        opts,
+        video_has_audio,
+    );
+    let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let out = run_hidden_cmd(ffmpeg_bin, &arg_refs)?;
+    if !out.status.success() || !output_path.exists() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let tail: String = stderr
+            .lines()
+            .rev()
+            .take(6)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join(" | ");
+        bail!("영상에 나레이션 합치기 실패: {}", tail);
+    }
+    let size_bytes = std::fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
+    Ok(VideoMuxResult {
+        output_path: output_path.to_string_lossy().to_string(),
+        size_bytes,
+        elapsed_ms: t0.elapsed().as_millis() as u64,
+        mixed_original_audio: opts.keep_original_audio && video_has_audio,
+        embedded_subtitles: opts.embed_subtitles_srt
+            && srt_path.map(|p| p.exists()).unwrap_or(false),
+    })
 }
 
 /// 스냅샷 참조 WAV까지 보호하는 고아 WAV / M4A 가비지 컬렉터 (v2.1 수정)
@@ -1130,5 +1523,116 @@ mod tests {
         assert_eq!(build_ffmpeg_atempo_chain(2.5), "atempo=2.0,atempo=1.2500");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn seamless_join_trims_dead_silence_and_uses_paragraph_gap_on_speaker_change() {
+        let mut padded = vec![0.0f32; INTERNAL_SAMPLE_RATE as usize / 2]; // 500ms 앞 무음
+        padded.extend((0..4800).map(|i| (i as f32 * 0.1).sin() * 0.3)); // 200ms 발화
+        padded.extend(vec![0.0f32; INTERNAL_SAMPLE_RATE as usize / 2]); // 500ms 뒤 무음
+        let trimmed = trim_silence_f32(&padded, INTERNAL_SAMPLE_RATE, -42.0, 30);
+        // 200ms 발화 + 앞뒤 30ms 패딩 ≈ 260ms (원본 1200ms 대비 대폭 단축)
+        assert!(trimmed.len() < 7_200, "무음 트리밍 실패: len={}", trimmed.len());
+        assert!(trimmed.len() >= 4_800, "발화가 과도하게 잘림: len={}", trimmed.len());
+
+        let base_chunk = StudioChunkDto {
+            chunk_id: "ch1_seq0001".into(),
+            chapter_idx: 1,
+            seq_idx: 1,
+            lang: "ko".into(),
+            speaker_id: "narrator".into(),
+            speaker_name: "해설자".into(),
+            speaker_color: "#94A3B8".into(),
+            speaker_confidence: 1.0,
+            emotion: EmotionTag::Neutral,
+            is_monologue: false,
+            speed_rate: 1.0,
+            pause_after_ms: 300,
+            display_text: "첫 문장".into(),
+            tts_input_text: "첫 문장".into(),
+            verify_ref_text: "첫 문장".into(),
+            status: ChunkStatus::Passed,
+            last_cer: Some(0.0),
+            last_speaker_sim: None,
+            last_reason: None,
+            wav_path: None,
+            prev_wav_path: None,
+            actual_duration_ms: None,
+            sync_start_ms: None,
+            sync_end_ms: None,
+        };
+        let same_spk = StudioChunkDto {
+            chunk_id: "ch1_seq0002".into(),
+            seq_idx: 2,
+            ..base_chunk.clone()
+        };
+        let other_spk = StudioChunkDto {
+            chunk_id: "ch1_seq0003".into(),
+            seq_idx: 3,
+            speaker_id: "hero".into(),
+            speaker_name: "주인공".into(),
+            ..base_chunk.clone()
+        };
+        let opts = SeamlessJoinOptions {
+            sentence_gap_ms: 220,
+            paragraph_gap_ms: 700,
+            ..SeamlessJoinOptions::default()
+        };
+        assert_eq!(resolve_seamless_pause_ms(&base_chunk, Some(&same_spk), &opts), 220);
+        assert_eq!(resolve_seamless_pause_ms(&base_chunk, Some(&other_spk), &opts), 700);
+        // 설정이 바뀌면 챕터 캐시 해시도 달라져 자동 재마스터링돼야 함
+        assert_ne!(
+            compute_chapter_aggregate_hash_with_opts(std::slice::from_ref(&base_chunk), &opts),
+            compute_chapter_aggregate_hash_with_opts(
+                std::slice::from_ref(&base_chunk),
+                &SeamlessJoinOptions::default()
+            )
+        );
+    }
+
+    #[test]
+    fn video_mux_args_support_replace_mix_and_srt_embed() {
+        let tmp_srt = std::env::temp_dir().join(format!("vof_mux_test_{}.srt", std::process::id()));
+        std::fs::write(&tmp_srt, "1\n00:00:00,000 --> 00:00:02,000\n테스트\n").unwrap();
+
+        let opts_mix = VideoMuxOptions {
+            video_path: "in.mp4".into(),
+            output_path: None,
+            keep_original_audio: true,
+            original_audio_volume: 0.2,
+            narration_volume: 1.1,
+            embed_subtitles_srt: true,
+            trim_to_shortest: true,
+        };
+        let args = build_video_mux_ffmpeg_args(
+            Path::new("in.mp4"),
+            Path::new("narr.wav"),
+            Some(&tmp_srt),
+            Path::new("out.mp4"),
+            &opts_mix,
+            true,
+        );
+        assert!(args.iter().any(|a| a == "copy"));
+        assert!(args.iter().any(|a| a.contains("amix=inputs=2")));
+        assert!(args.iter().any(|a| a == "mov_text"));
+        assert!(args.iter().any(|a| a == "-shortest"));
+
+        let opts_replace = VideoMuxOptions {
+            keep_original_audio: false,
+            embed_subtitles_srt: false,
+            ..VideoMuxOptions::default()
+        };
+        let args2 = build_video_mux_ffmpeg_args(
+            Path::new("in.mp4"),
+            Path::new("narr.wav"),
+            Some(&tmp_srt),
+            Path::new("out.mp4"),
+            &opts_replace,
+            true,
+        );
+        assert!(!args2.iter().any(|a| a.contains("amix")));
+        assert!(!args2.iter().any(|a| a == "mov_text"));
+
+        let _ = std::fs::remove_file(&tmp_srt);
     }
 }
