@@ -74,15 +74,15 @@ export function DashboardPage() {
     try {
       const selected = await open({
         multiple: true,
-        filters: [{ name: "전자책 · 텍스트", extensions: ["txt", "epub", "pdf"] }],
+        filters: [{ name: "전자책 · 마크다운 · 텍스트", extensions: ["txt", "md", "markdown", "epub", "pdf"] }],
       });
       if (!selected) return;
       const paths = Array.isArray(selected) ? selected : [selected];
       setBusy(true);
       const summary = await ipc<ProjectSummary>("create_project_from_files", { paths });
       await refreshProjects();
-      await openProjectInWizard(summary, 2);
-      showToast("pass", `'${summary.title}' 책을 성공적으로 불러왔습니다.`);
+      await openProjectInWizard(summary, 1);
+      showToast("pass", `'${summary.title}' 문서를 정규화 Markdown(.md)으로 불러왔습니다. 1단계에서 번역 언어를 설정하거나 바로 2단계로 넘어가세요.`);
     } catch (e) {
       showToast("error", String(e));
     } finally {
@@ -176,7 +176,7 @@ export function DashboardPage() {
             <FolderOpen className="w-7 h-7 text-[var(--color-accent-500)] mb-3" />
             <div className="font-bold text-base">내 책 파일 열기</div>
             <p className="text-xs text-[var(--color-text-secondary)] mt-1">
-              .txt (다중 합본 자연정렬) · .epub · 텍스트 .pdf 지원
+              .txt · .md · .epub · .pdf 지원 (자동 정규화 Markdown 변환 + 다국어 번역)
             </p>
           </button>
 

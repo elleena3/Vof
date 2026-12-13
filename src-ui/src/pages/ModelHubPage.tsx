@@ -9,17 +9,25 @@ import {
   Trash2,
   Cpu,
   Zap,
+  RefreshCw,
+  ShieldCheck,
+  Sparkles,
 } from "lucide-react";
 import { useAppStore } from "../stores/appStore";
 import { ipc, isTauriEnv } from "../lib/tauri";
-import type { EnginePackInfo, ModelCatalogItem, ModelRole } from "../types/ipc";
+import type {
+  EngineAutoInstallReport,
+  EnginePackInfo,
+  ModelCatalogItem,
+  ModelRole,
+} from "../types/ipc";
 
 const ROLE_LABELS: Record<ModelRole, string> = {
-  LlmAnalysis: "1. 책 분석 AI",
-  TtsMain: "2. 목소리 AI (본편)",
-  TtsAnchor: "2. 목소리 AI (창조)",
-  AsrVerifier: "3. 발음 검수 AI",
-  SpeakerGuard: "3. 음색 감시 AI",
+  LlmAnalysis: "1. 책 분석 · 번역 AI",
+  TtsMain: "2. 목소리 AI",
+  TtsAnchor: "2. 목소리 AI",
+  AsrVerifier: "3. 발음 · 번역 검수 AI (ASR)",
+  SpeakerGuard: "3. 화자 음색 지문 감시 AI (256D)",
 };
 
 export function ModelHubPage() {
@@ -28,6 +36,9 @@ export function ModelHubPage() {
     setModels,
     profile,
     expertMode,
+    autoInstallEngines,
+    engineAutoStatus,
+    setEngineAutoStatus,
     downloadProgress,
     setDownloadProgress,
     showToast,
@@ -35,6 +46,7 @@ export function ModelHubPage() {
   const [roleFilter, setRoleFilter] = useState<string>("ALL");
   const [packs, setPacks] = useState<EnginePackInfo[]>([]);
   const [showAllPacks, setShowAllPacks] = useState(false);
+  const [autoBusy, setAutoBusy] = useState(false);
 
   const reloadModels = async () => {
     const list = await ipc<ModelCatalogItem[]>("get_model_catalog");
@@ -54,6 +66,20 @@ export function ModelHubPage() {
   useEffect(() => {
     reloadPacks();
   }, []);
+
+  const handleEnsureRequiredEngines = async () => {
+    setAutoBusy(true);
+    try {
+      const rep = await ipc<EngineAutoInstallReport>("ensure_recommended_engine_packs");
+      setEngineAutoStatus(rep);
+      await reloadPacks();
+      showToast(rep.failed_packs.length > 0 ? "warn" : "pass", rep.summary_message);
+    } catch (e) {
+      showToast("error", String(e));
+    } finally {
+      setAutoBusy(false);
+    }
+  };
 
   const handleDownloadModel = async (m: ModelCatalogItem) => {
     try {
@@ -133,13 +159,20 @@ export function ModelHubPage() {
   };
 
   const filtered =
-    roleFilter === "ALL" ? models : models.filter((m) => m.role === roleFilter);
+    roleFilter === "ALL"
+      ? models
+      : roleFilter === "TtsMain"
+      ? models.filter((m) => m.role === "TtsMain" || m.role === "TtsAnchor")
+      : roleFilter === "VERIFY_GROUP"
+      ? models.filter((m) => m.role === "AsrVerifier" || m.role === "SpeakerGuard")
+      : models.filter((m) => m.role === roleFilter);
 
   const recommendedPacks = packs.filter((p) => {
     if (!profile) return true;
     if (!profile.has_avx2) return p.target_device === "cpu_legacy";
-    if (profile.gpu.supports_cuda) return p.target_device === "cuda";
-    if (profile.gpu.supports_vulkan) return p.target_device === "vulkan";
+    if (profile.gpu.supports_cuda && profile.gpu.vram_gb >= 4.0) return p.target_device === "cuda";
+    if (profile.gpu.supports_vulkan && profile.gpu.vram_gb >= 4.0)
+      return p.target_device === "vulkan";
     return false;
   });
   const visiblePacks = showAllPacks
@@ -175,10 +208,10 @@ export function ModelHubPage() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-extrabold flex items-center gap-2">
-            <Package className="w-6 h-6 text-[var(--color-accent-500)]" /> 모델 허브 · 실다운로드 & 가속팩
+            <Package className="w-6 h-6 text-[var(--color-accent-500)]" /> 모델 허브 · 필수 엔진 자동설치 & AI 모델
           </h1>
           <p className="text-xs text-[var(--color-text-secondary)] mt-1">
-            내 PC 환경({profile?.tier_label ?? "진단 중"})에 맞춰 구동 가능한 AI 모델과 GPU/구형 CPU 엔진 팩을 1클릭 이어받기합니다.
+            내 PC 환경({profile?.tier_label ?? "진단 중"})에 맞는 CPU/GPU 필수 엔진은 자동 설치되며, 원하는 AI 모델을 1클릭 이어받기합니다.
           </p>
         </div>
         <button
@@ -189,10 +222,10 @@ export function ModelHubPage() {
         </button>
       </div>
 
-      {/* PC 환경 맞춤 GPU 가속팩 / 구형 CPU 호환팩 섹션 */}
-      {packs.length > 0 && (
-        <section className="p-4 rounded-2xl bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
+      {/* 필수 엔진 자동 설치 상태 배너 + 가속팩 목록 */}
+      <section className="p-4 rounded-2xl bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="space-y-1">
             <div className="flex items-center gap-2 text-sm font-bold">
               {profile?.gpu.name ? (
                 <Zap className="w-4 h-4 text-[var(--color-accent-500)]" />
@@ -200,21 +233,44 @@ export function ModelHubPage() {
                 <Cpu className="w-4 h-4 text-[var(--color-status-info)]" />
               )}
               <span>
-                {!profile?.has_avx2
-                  ? "구형 CPU 호환 엔진팩 (non-AVX2 안전 빌드 추천)"
-                  : profile?.gpu.name
-                  ? `GPU 가속 엔진팩 (${profile.gpu.name} 감지됨 · 기본 CPU 번들도 항상 대기)`
-                  : "선택형 엔진 가속팩 (GPU 없음 — 기본 내장 CPU 엔진으로 즉시 동작)"}
+                필수 엔진 자동 관리 ·{" "}
+                {autoInstallEngines ? (
+                  <span className="text-[var(--color-status-pass)]">자동 설치 켜짐</span>
+                ) : (
+                  <span className="text-[var(--color-text-muted)]">수동 모드</span>
+                )}
               </span>
             </div>
-            <button
-              onClick={() => setShowAllPacks(!showAllPacks)}
-              className="text-xs text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] underline"
-            >
-              {showAllPacks ? "추천 팩만 보기" : `전체 ${packs.length}종 보기`}
-            </button>
+            <p className="text-xs text-[var(--color-text-secondary)]">
+              {engineAutoStatus?.summary_message ??
+                (!profile?.has_avx2
+                  ? "구형 CPU(non-AVX2) 감지됨 — 호환 안전 엔진팩을 자동 설치합니다."
+                  : profile?.gpu.name
+                  ? `${profile.gpu.name} (${profile.gpu.vram_gb.toFixed(1)}GB VRAM) 감지됨 — 기본 CPU 번들 외 GPU 가속팩을 자동 설치합니다.`
+                  : "기본 CPU 엔진(llama-cpu · CrispASR CPU · FFmpeg)이 이미 내장되어 즉시 사용할 수 있습니다.")}
+            </p>
           </div>
+          <div className="flex items-center gap-2">
+            <button
+              disabled={autoBusy}
+              onClick={handleEnsureRequiredEngines}
+              className="px-3 py-1.5 rounded-lg bg-[var(--color-bg-elevated)] border border-[var(--color-border-strong)] text-xs font-semibold flex items-center gap-1"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${autoBusy ? "animate-spin" : ""}`} />
+              {autoBusy ? "점검·설치 중..." : "사양 맞춤 자동 설치 점검"}
+            </button>
+            {packs.length > 0 && (
+              <button
+                onClick={() => setShowAllPacks(!showAllPacks)}
+                className="text-xs text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] underline"
+              >
+                {showAllPacks ? "추천 팩만 보기" : `전체 ${packs.length}종 보기`}
+              </button>
+            )}
+          </div>
+        </div>
 
+        {packs.length > 0 && (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             {visiblePacks.map((p) => {
               const live = downloadProgress[p.pack_id];
@@ -236,7 +292,7 @@ export function ModelHubPage() {
                       <div className="mt-1.5 text-[11px] font-mono text-[var(--color-accent-500)]">
                         {live.stage === "extracting"
                           ? "격리 폴더에 압축 해제 중..."
-                          : `다운로드 중 ${pct}%`}
+                          : `자동 다운로드 중 ${pct}%`}
                       </div>
                     )}
                   </div>
@@ -263,18 +319,16 @@ export function ModelHubPage() {
               );
             })}
           </div>
-        </section>
-      )}
+        )}
+      </section>
 
-      {/* 역할 필터 칩 */}
+      {/* 통합 역할 필터 칩 (목소리 창조 모델은 2. 목소리 AI로 통합!) */}
       <div className="flex flex-wrap gap-2">
         {[
           ["ALL", "전체"],
-          ["LlmAnalysis", "1. 책 분석 AI"],
-          ["TtsMain", "2. 목소리 AI"],
-          ["TtsAnchor", "2. 목소리 창조"],
-          ["AsrVerifier", "3. 발음 검수"],
-          ["SpeakerGuard", "3. 음색 감시"],
+          ["LlmAnalysis", "1. 책 분석 · 번역 AI"],
+          ["TtsMain", "2. 목소리 AI (낭독 · 창조 통합)"],
+          ["VERIFY_GROUP", "3. 발음 · 음색 검수 AI"],
         ].map(([k, label]) => (
           <button
             key={k}
@@ -310,8 +364,20 @@ export function ModelHubPage() {
               <div className="space-y-2">
                 <div className="flex items-start justify-between gap-2">
                   <div>
-                    <div className="text-[11px] text-[var(--color-text-muted)] font-semibold">
-                      {ROLE_LABELS[m.role]} {expertMode ? `· ${m.backend}` : ""}
+                    <div className="text-[11px] text-[var(--color-text-muted)] font-semibold flex flex-wrap items-center gap-1.5">
+                      <span>
+                        {ROLE_LABELS[m.role]} {expertMode ? `· ${m.backend}` : ""}
+                      </span>
+                      {m.supports_voice_design && (
+                        <span className="px-1.5 py-0.5 rounded bg-[var(--color-accent-soft)] text-[var(--color-accent-500)] text-[10px] font-bold inline-flex items-center gap-0.5">
+                          <Sparkles className="w-2.5 h-2.5" /> 목소리 창조 · 단독 낭독
+                        </span>
+                      )}
+                      {m.uncensored_verbatim && m.role === "LlmAnalysis" && !isBuiltin && (
+                        <span className="px-1.5 py-0.5 rounded bg-[var(--color-status-info)]/15 text-[var(--color-status-info)] text-[10px] font-bold inline-flex items-center gap-0.5">
+                          <ShieldCheck className="w-2.5 h-2.5" /> 검열제거 · 본문 그대로
+                        </span>
+                      )}
                     </div>
                     <h3 className="font-bold text-sm mt-0.5">
                       {m.display_name}{" "}
@@ -342,6 +408,10 @@ export function ModelHubPage() {
                   </span>
                   <span className="px-2 py-0.5 rounded bg-[var(--color-bg-elevated)]">
                     장치: {m.supported_devices.join(" / ").toUpperCase()}
+                  </span>
+                  <span className="px-2 py-0.5 rounded bg-[var(--color-bg-elevated)]">
+                    언어: {m.supported_langs.slice(0, 4).join(", ").toUpperCase()}
+                    {m.supported_langs.length > 4 ? ` +${m.supported_langs.length - 4}` : ""}
                   </span>
                 </div>
 

@@ -35,10 +35,10 @@ export function BenchLabPage() {
     try {
       const models =
         stage === "tts"
-          ? ["supertonic3_onnx", "qwen3_06b_base"]
+          ? ["supertonic3_onnx", "qwen3_06b_base", "qwen3_17b_anchor"]
           : stage === "llm"
-          ? ["qwen35_4b_q4", "qwen35_9b_q4"]
-          : ["cohere_transcribe2_nano", "cohere_transcribe2_2b"];
+          ? ["qwen35_4b_q4", "qwen35_9b_q4", "huihui_gemma4_12b_abliterated"]
+          : ["qwen3_asr_06b", "cohere_transcribe2_nano", "qwen3_asr_17b"];
       const rep = await ipc<BenchReport>("run_benchmark", {
         stage,
         modelIds: models,
@@ -349,6 +349,9 @@ export function SettingsPage() {
     setComputePolicy,
     noiseMode,
     setNoiseMode,
+    autoInstallEngines,
+    setAutoInstallEngines,
+    setEngineAutoStatus,
     expertMode,
     toggleExpertMode,
     updateInfo,
@@ -376,7 +379,7 @@ export function SettingsPage() {
       <section className="p-5 rounded-2xl bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <div className="font-bold">VoxForge-RS v{updateInfo?.current_version ?? "0.3.1"}</div>
+            <div className="font-bold">VoxForge-RS v{updateInfo?.current_version ?? "0.4.0"}</div>
             <div className="text-xs text-[var(--color-text-secondary)]">
               {updateInfo?.release_notes ?? "GitHub Releases 기반 자동/수동 업데이트를 지원합니다."}
             </div>
@@ -453,6 +456,16 @@ export function SettingsPage() {
               setComputePolicy(policy);
               await ipc("set_compute_device_policy", { policy }).catch(() => {});
               showToast("info", `연산 장치 정책을 '${policy}'로 저장했습니다.`);
+              if (autoInstallEngines && policy !== "CpuOnly") {
+                ipc<import("../types/ipc").EngineAutoInstallReport>("ensure_recommended_engine_packs")
+                  .then((rep) => {
+                    setEngineAutoStatus(rep);
+                    if (rep.newly_installed_packs.length > 0) {
+                      showToast("pass", rep.summary_message);
+                    }
+                  })
+                  .catch(() => {});
+              }
             }}
             className="px-3 py-1.5 rounded-lg bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)] text-xs"
           >
@@ -461,6 +474,35 @@ export function SettingsPage() {
             <option value="Vulkan" className="bg-[#1A1C21]">Vulkan GPU 우선</option>
             <option value="Cuda" className="bg-[#1A1C21]">NVIDIA CUDA 우선</option>
           </select>
+        </div>
+
+        <div className="flex items-center justify-between text-sm">
+          <div>
+            <div>⚡ 사양 맞춤 필수 엔진 자동 설치</div>
+            <div className="text-xs text-[var(--color-text-secondary)]">
+              앱 실행 시 내 PC(NVIDIA CUDA · AMD/Intel Vulkan · 구형 non-AVX2 CPU)에 필요한 엔진 팩을 자동으로 내려받아 설치합니다.
+            </div>
+          </div>
+          <button
+            onClick={async () => {
+              const next = !autoInstallEngines;
+              setAutoInstallEngines(next);
+              await ipc("set_auto_install_engines_setting", { enabled: next }).catch(() => {});
+              showToast(
+                "info",
+                next
+                  ? "필수 엔진 자동 설치를 켰습니다."
+                  : "필수 엔진 자동 설치를 껐습니다 (모델 허브에서 수동 설치 가능)."
+              );
+            }}
+            className={`px-3.5 py-1.5 rounded-lg text-xs font-bold shrink-0 ${
+              autoInstallEngines
+                ? "bg-[var(--color-status-pass)] text-[#121316]"
+                : "bg-[var(--color-bg-elevated)]"
+            }`}
+          >
+            {autoInstallEngines ? "켜짐 (추천)" : "꺼짐"}
+          </button>
         </div>
 
         <div className="flex items-center justify-between text-sm">

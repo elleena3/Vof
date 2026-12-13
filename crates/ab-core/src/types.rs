@@ -282,6 +282,8 @@ pub struct ModelSpec {
     #[serde(default)]
     pub supports_voice_design: bool,
     #[serde(default)]
+    pub uncensored_verbatim: bool,
+    #[serde(default)]
     pub supported_langs: Vec<String>,
     pub scores: ModelScores,
     #[serde(default)]
@@ -335,6 +337,12 @@ pub struct ModelCatalogItem {
     pub download_size_gb: f64,
     pub min_available_ram_gb: f64,
     pub requires_nvme: bool,
+    #[serde(default)]
+    pub supports_cloning: bool,
+    #[serde(default)]
+    pub supports_voice_design: bool,
+    #[serde(default)]
+    pub uncensored_verbatim: bool,
     pub supported_langs: Vec<String>,
     pub scores: ModelScores,
     pub tags: Vec<String>,

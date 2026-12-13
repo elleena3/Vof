@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   Play,
@@ -13,6 +13,9 @@ import {
   Mic,
   BookmarkPlus,
   GitMerge,
+  Languages,
+  FileText,
+  ShieldCheck,
 } from "lucide-react";
 import { useAppStore } from "../stores/appStore";
 import { ipc, toAssetUrl } from "../lib/tauri";
@@ -22,11 +25,27 @@ import type {
   ExportMode,
   LlmAnalysisSummary,
   ProjectDetailsDto,
+  ProjectMarkdownDto,
   StudioChunkDto,
 } from "../types/ipc";
 
+const TARGET_LANGUAGES: Array<{ code: string; label: string }> = [
+  { code: "original", label: "원문 언어 그대로 (번역 안 함)" },
+  { code: "ko", label: "한국어 (Korean)로 번역 오디오북" },
+  { code: "en", label: "영어 (English)로 번역 오디오북" },
+  { code: "ja", label: "일본어 (日本語)로 번역 오디오북" },
+  { code: "zh", label: "중국어 (中文)로 번역 오디오북" },
+  { code: "es", label: "스페인어 (Español)로 번역 오디오북" },
+  { code: "fr", label: "프랑스어 (Français)로 번역 오디오북" },
+  { code: "de", label: "독일어 (Deutsch)로 번역 오디오북" },
+  { code: "it", label: "이탈리아어 (Italiano)로 번역 오디오북" },
+  { code: "pt", label: "포르투갈어 (Português)로 번역 오디오북" },
+  { code: "ru", label: "러시아어 (Русский)로 번역 오디오북" },
+  { code: "vi", label: "베트남어 (Tiếng Việt)로 번역 오디오북" },
+];
+
 const STEPS = [
-  { id: 1 as const, label: "1. 책 열기" },
+  { id: 1 as const, label: "1. 책 · MD · 언어" },
   { id: 2 as const, label: "2. 대본 · 인물" },
   { id: 3 as const, label: "3. 목소리 고정" },
   { id: 4 as const, label: "4. 제작 · 검수" },
@@ -43,6 +62,7 @@ export function WizardPage() {
     setActiveChapterIdx,
     chunks,
     setChunks,
+    models,
     buildProgress,
     setBuildProgress,
     activeStageNotice,
@@ -68,6 +88,10 @@ export function WizardPage() {
   const [mergeTarget, setMergeTarget] = useState("");
   const [promptDrafts, setPromptDrafts] = useState<Record<string, string>>({});
   const [anchorBusyId, setAnchorBusyId] = useState<string | null>(null);
+  const [sourceMd, setSourceMd] = useState<ProjectMarkdownDto | null>(null);
+  const [showMdPreview, setShowMdPreview] = useState(false);
+  const [targetLang, setTargetLang] = useState<string>("original");
+  const [verbatimUncensored, setVerbatimUncensored] = useState<boolean>(false);
 
   const listParentRef = useRef<HTMLDivElement | null>(null);
   const rowVirtualizer = useVirtualizer({
@@ -76,6 +100,19 @@ export function WizardPage() {
     estimateSize: () => 136,
     overscan: 6,
   });
+
+  const activePid = activeProject?.summary.project_id ?? null;
+
+  useEffect(() => {
+    if (!activePid) return;
+    ipc<ProjectMarkdownDto>("get_project_source_markdown", { projectId: activePid })
+      .then((dto) => {
+        setSourceMd(dto);
+        setTargetLang(dto.target_lang || "original");
+        setVerbatimUncensored(dto.verbatim_uncensored);
+      })
+      .catch(() => {});
+  }, [activePid]);
 
   if (!activeProject) {
     return (
@@ -94,6 +131,28 @@ export function WizardPage() {
   }
 
   const projectId = activeProject.summary.project_id;
+  const defaultTtsModel = models.find(
+    (m) =>
+      (m.role === "TtsMain" || m.role === "TtsAnchor") &&
+      m.install_state.kind === "Installed" &&
+      m.install_state.is_default
+  );
+  const defaultLlmModel = models.find(
+    (m) =>
+      m.role === "LlmAnalysis" &&
+      m.install_state.kind === "Installed" &&
+      m.install_state.is_default
+  );
+
+  const persistLangOptions = async (nextLang: string, nextVerbatim: boolean) => {
+    setTargetLang(nextLang);
+    setVerbatimUncensored(nextVerbatim);
+    await ipc("set_project_language_options", {
+      projectId,
+      targetLang: nextLang,
+      verbatimUncensored: nextVerbatim,
+    }).catch(() => {});
+  };
 
   const reloadChunks = async (chapIdx = activeChapterIdx, flagged = onlyFlagged) => {
     const list = await ipc<StudioChunkDto[]>("get_chapter_chunks_cmd", {
@@ -112,12 +171,21 @@ export function WizardPage() {
   const handleRunLlmAnalysis = async () => {
     setLlmBusy(true);
     try {
-      const summary = await ipc<LlmAnalysisSummary>("analyze_project_with_llm", { projectId });
+      const summary = await ipc<LlmAnalysisSummary>("analyze_project_with_llm", {
+        projectId,
+        targetLang,
+        verbatimUncensored,
+      });
       await reloadDetails();
       await reloadChunks();
+      const langNote =
+        summary.target_lang !== "original"
+          ? ` · ${summary.target_lang.toUpperCase()} 번역`
+          : "";
+      const verbNote = summary.verbatim_uncensored ? " · 검열제거 원문충실" : "";
       showToast(
         "pass",
-        `AI 대본 분석 완료 (${summary.engine_used} · ${summary.active_device.toUpperCase()} · ${summary.total_chunks}문장, 신규 인물 ${summary.discovered_characters}명)`
+        `AI 대본 분석 완료 (${summary.engine_used} · ${summary.active_device.toUpperCase()}${langNote}${verbNote} · ${summary.total_chunks}문장, 신규 인물 ${summary.discovered_characters}명)`
       );
     } catch (e) {
       showToast("warn", String(e));
@@ -260,6 +328,9 @@ export function WizardPage() {
     return <span className="text-[var(--color-text-muted)]">● 대기</span>;
   };
 
+  const targetLangLabel =
+    TARGET_LANGUAGES.find((l) => l.code === targetLang)?.label ?? targetLang.toUpperCase();
+
   return (
     <div className="flex flex-col h-full">
       {/* 56px 5단계 위자드 스텝 바 */}
@@ -301,18 +372,108 @@ export function WizardPage() {
       {/* 단계별 메인 컨텐츠 */}
       <div className="flex-1 overflow-hidden p-5">
         {wizardStep === 1 && (
-          <div className="max-w-3xl mx-auto space-y-4">
-            <h2 className="text-lg font-bold">1단계: 책 정보 & 포함 챕터 확인</h2>
+          <div className="max-w-3xl mx-auto space-y-4 overflow-y-auto h-full pb-6">
+            <h2 className="text-lg font-bold">1단계: 책 정보 · 정규화 Markdown(.md) · 번역 언어 설정</h2>
+
             <div className="p-4 rounded-xl bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] space-y-2 text-sm">
-              <div><b>제목:</b> {activeProject.summary.title}</div>
-              <div><b>낭독 방식:</b> {activeProject.summary.book_mode}</div>
-              <div><b>총 챕터:</b> {activeProject.chapters.length}개</div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div><b>제목:</b> {activeProject.summary.title}</div>
+                {sourceMd && (
+                  <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-[var(--color-status-pass)]/15 text-[var(--color-status-pass)]">
+                    ✓ {sourceMd.source_format.toUpperCase()} → 정규화 Markdown (.md) 변환 완료 ({sourceMd.total_chars.toLocaleString()}자)
+                  </span>
+                )}
+              </div>
+              <div><b>낭독 방식:</b> {activeProject.summary.book_mode} · <b>총 챕터:</b> {activeProject.chapters.length}개</div>
+              <p className="text-xs text-[var(--color-text-secondary)]">
+                PDF·EPUB·TXT 등 어떤 형식의 문서를 열어도 AI 모델이 가장 정확하게 읽는 정규화 Markdown(.md)으로 먼저 변환한 뒤 화자 분석·번역을 수행합니다.
+              </p>
             </div>
+
+            {/* 번역 오디오북 목표 언어 & 검열제거 원문 충실 설정 */}
+            <div className="p-4 rounded-xl bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] space-y-4">
+              <div className="space-y-1.5">
+                <label className="text-sm font-bold flex items-center gap-1.5">
+                  <Languages className="w-4 h-4 text-[var(--color-accent-500)]" />
+                  오디오북 목표 언어 (번역 오디오북 설정)
+                </label>
+                <p className="text-xs text-[var(--color-text-secondary)]">
+                  원하는 나라의 언어를 선택하면 2단계에서 책 분석 AI(LLM)가 화자·감정 분석과 문학 번역을 동시에 처리하고, 4단계 목소리 AI가 해당 언어로 낭독합니다.
+                </p>
+                <select
+                  value={targetLang}
+                  onChange={(e) => persistLangOptions(e.target.value, verbatimUncensored)}
+                  className="w-full px-3 py-2 rounded-lg bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)] text-xs font-semibold"
+                >
+                  {TARGET_LANGUAGES.map((l) => (
+                    <option key={l.code} value={l.code} className="bg-[#1A1C21]">
+                      {l.label}
+                    </option>
+                  ))}
+                </select>
+                {targetLang === "zh" && defaultTtsModel?.model_id === "supertonic3_onnx" && (
+                  <div className="text-[11px] text-[var(--color-status-warn)] bg-[var(--color-status-warn)]/10 px-3 py-2 rounded-lg">
+                    💡 현재 기본 목소리 AI가 Supertonic 3입니다. 중국어(中文) 번역 오디오북 낭독에는 [모델 허브]에서 <b>Qwen3-TTS (0.6B 또는 1.7B VoiceDesign)</b>를 기본 지정해 주세요.
+                  </div>
+                )}
+              </div>
+
+              <div className="flex items-start justify-between gap-3 pt-3 border-t border-[var(--color-border-subtle)]">
+                <div>
+                  <div className="text-sm font-bold flex items-center gap-1.5">
+                    <ShieldCheck className="w-4 h-4 text-[var(--color-status-info)]" />
+                    검열 제거 · 본문 그대로 (Verbatim) 모드
+                  </div>
+                  <p className="text-xs text-[var(--color-text-secondary)] mt-0.5">
+                    소설·문학 원문이나 번역 결과에서 거친 대사·어두운 묘사를 순화·생략·요약하지 않고 본문 그대로 옮깁니다.
+                    {defaultLlmModel?.uncensored_verbatim && (
+                      <span className="text-[var(--color-status-pass)] font-semibold">
+                        {" "}({defaultLlmModel.display_name} 사용 시 기본 활성화)
+                      </span>
+                    )}
+                  </p>
+                </div>
+                <button
+                  onClick={() => persistLangOptions(targetLang, !verbatimUncensored)}
+                  className={`px-3.5 py-1.5 rounded-lg text-xs font-bold shrink-0 ${
+                    verbatimUncensored
+                      ? "bg-[var(--color-status-info)] text-[#121316]"
+                      : "bg-[var(--color-bg-elevated)]"
+                  }`}
+                >
+                  {verbatimUncensored ? "켜짐 (본문 그대로)" : "꺼짐"}
+                </button>
+              </div>
+            </div>
+
+            {/* 정규화 Markdown 미리보기 */}
+            {sourceMd && (
+              <div className="p-4 rounded-xl bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold flex items-center gap-1.5">
+                    <FileText className="w-4 h-4 text-[var(--color-accent-500)]" />
+                    정규화 변환된 Markdown (.md) 원본 확인
+                  </span>
+                  <button
+                    onClick={() => setShowMdPreview(!showMdPreview)}
+                    className="text-xs px-2.5 py-1 rounded-lg bg-[var(--color-bg-elevated)] font-semibold"
+                  >
+                    {showMdPreview ? "미리보기 접기" : "변환된 .md 미리보기"}
+                  </button>
+                </div>
+                {showMdPreview && (
+                  <pre className="max-h-72 overflow-y-auto p-3 rounded-lg bg-[var(--color-bg-elevated)] text-xs font-mono whitespace-pre-wrap leading-relaxed border border-[var(--color-border-subtle)]">
+                    {sourceMd.markdown_preview}
+                  </pre>
+                )}
+              </div>
+            )}
+
             <button
               onClick={() => setWizardStep(2)}
               className="px-5 py-2.5 rounded-xl bg-[var(--color-accent-500)] text-[#121316] font-bold text-sm"
             >
-              다음: 등장인물 & 대본 확인 →
+              다음: 등장인물 & 대본 분석{targetLang !== "original" ? " · 번역" : ""} →
             </button>
           </div>
         )}
@@ -339,16 +500,53 @@ export function WizardPage() {
                 </button>
               </div>
 
+              {/* 빠른 번역 언어 & 검열제거 토글 */}
+              <div className="p-2.5 rounded-xl bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)] space-y-2">
+                <div className="flex items-center gap-1.5 text-[11px] font-bold text-[var(--color-text-secondary)]">
+                  <Languages className="w-3.5 h-3.5 text-[var(--color-accent-500)]" />
+                  목표 언어 · 원문 충실 설정
+                </div>
+                <select
+                  value={targetLang}
+                  onChange={(e) => persistLangOptions(e.target.value, verbatimUncensored)}
+                  className="w-full px-2 py-1.5 rounded bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] text-xs"
+                >
+                  {TARGET_LANGUAGES.map((l) => (
+                    <option key={l.code} value={l.code} className="bg-[#1A1C21]">
+                      {l.label}
+                    </option>
+                  ))}
+                </select>
+                <label className="flex items-center gap-1.5 text-[11px] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={verbatimUncensored}
+                    onChange={(e) => persistLangOptions(targetLang, e.target.checked)}
+                  />
+                  <span>검열 제거 · 본문 그대로(Verbatim) 유지</span>
+                </label>
+              </div>
+
               <button
                 disabled={llmBusy}
                 onClick={handleRunLlmAnalysis}
-                className="w-full py-2 rounded-xl bg-[var(--color-accent-soft)] border border-[var(--color-accent-500)]/50 text-[var(--color-accent-500)] font-bold text-xs flex items-center justify-center gap-1.5"
+                className="w-full py-2.5 px-3 rounded-xl bg-[var(--color-accent-soft)] border border-[var(--color-accent-500)]/50 text-[var(--color-accent-500)] font-bold text-xs flex items-center justify-center gap-1.5"
               >
-                <Sparkles className="w-3.5 h-3.5" />
+                <Sparkles className="w-3.5 h-3.5 shrink-0" />
                 {llmBusy
                   ? activeStageNotice ?? "AI 정밀 화자·감정 분석 중..."
+                  : targetLang !== "original"
+                  ? `AI 화자 분석 및 ${targetLang.toUpperCase()} 번역 실행`
+                  : verbatimUncensored
+                  ? "AI 정밀 화자·감정 분석 (본문 그대로)"
                   : "설치된 LLM으로 정밀 화자·감정 분석"}
               </button>
+
+              {targetLang !== "original" && (
+                <div className="text-[11px] text-[var(--color-text-secondary)] px-1">
+                  선택된 목표 언어: <b>{targetLangLabel}</b> (정규화 .md 원문 기준으로 번역)
+                </div>
+              )}
 
               <div className="space-y-2">
                 {activeProject.characters.map((ch) => (
@@ -468,8 +666,11 @@ export function WizardPage() {
                       >
                         <div className="p-3 rounded-xl bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)]">
                           <div className="flex items-center justify-between text-xs mb-1">
-                            <span className="font-bold" style={{ color: c.speaker_color }}>
+                            <span className="font-bold flex items-center gap-1.5" style={{ color: c.speaker_color }}>
                               {c.speaker_name} · {c.emotion}
+                              <span className="px-1.5 py-0.2 rounded bg-[var(--color-bg-surface)] text-[10px] font-mono text-[var(--color-text-secondary)]">
+                                {c.lang.toUpperCase()}
+                              </span>
                             </span>
                             {statusBadge(c)}
                           </div>
@@ -489,7 +690,7 @@ export function WizardPage() {
             <div>
               <h2 className="text-lg font-bold">3단계: 캐릭터 목소리 고정 (앵커 생성 · 성우함 저장)</h2>
               <p className="text-xs text-[var(--color-text-secondary)] mt-1">
-                목소리 분위기를 적고 [기준 목소리 생성]을 누르면 설치된 TTS AI(Qwen3-TTS / Supertonic 3)로 5~10초 앵커 음성을 만들어 고정합니다.
+                목소리 분위기를 적고 [기준 목소리 생성]을 누르면 설치된 목소리 AI(Qwen3-TTS VoiceDesign/0.6B 또는 Supertonic 3)로 기준 음성을 만들어 고정합니다.
               </p>
             </div>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">

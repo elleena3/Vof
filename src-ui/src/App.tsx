@@ -14,7 +14,12 @@ import {
 } from "./pages/BenchDoctorSettingsPages";
 import { useAppStore } from "./stores/appStore";
 import { ipc, isTauriEnv, subscribeAppEvents } from "./lib/tauri";
-import type { ModelCatalogItem, ProjectSummary, SystemProfile } from "./types/ipc";
+import type {
+  EngineAutoInstallReport,
+  ModelCatalogItem,
+  ProjectSummary,
+  SystemProfile,
+} from "./types/ipc";
 
 export function App() {
   const {
@@ -24,6 +29,8 @@ export function App() {
     setProfile,
     setProjects,
     setModels,
+    setAutoInstallEngines,
+    setEngineAutoStatus,
     setHeartbeat,
     setBuildProgress,
     setDownloadProgress,
@@ -37,14 +44,16 @@ export function App() {
 
     (async () => {
       try {
-        const [prof, projs, catalog] = await Promise.all([
+        const [prof, projs, catalog, autoEng] = await Promise.all([
           ipc<SystemProfile>("get_hardware_profile"),
           ipc<ProjectSummary[]>("list_projects"),
           ipc<ModelCatalogItem[]>("get_model_catalog"),
+          ipc<boolean>("get_auto_install_engines_setting").catch(() => true),
         ]);
         setProfile(prof);
         setProjects(projs);
         setModels(catalog);
+        setAutoInstallEngines(autoEng);
       } catch (e) {
         showToast("warn", String(e));
       }
@@ -69,7 +78,7 @@ export function App() {
         } else if (ev.kind === "StageSwitched") {
           const label =
             ev.stage === "llm_analysis"
-              ? `책 분석 AI 가동 중 (${ev.model_id})`
+              ? `책 분석·번역 AI 가동 중 (${ev.model_id})`
               : ev.stage === "tts_synthesis"
               ? `목소리 AI 가동 중 (${ev.model_id})`
               : ev.stage === "asr_verify"
@@ -79,6 +88,11 @@ export function App() {
         } else if (ev.kind === "LlmPrefillHeartbeat") {
           if (ev.phase === "completed") {
             setActiveStageNotice(null);
+          } else if (ev.phase.startsWith("translating_")) {
+            const langCode = ev.phase.replace("translating_", "").toUpperCase();
+            setActiveStageNotice(
+              `${ev.chapter_idx}장 AI 화자 분석 및 ${langCode} 번역 중... (${ev.elapsed_sec}초 경과)`
+            );
           } else {
             setActiveStageNotice(
               `${ev.chapter_idx}장 AI 대본 분석 중... (${ev.elapsed_sec}초 경과)`
@@ -103,6 +117,18 @@ export function App() {
           );
         }
       });
+
+      // 내 PC 사양에 맞는 필수 엔진(GPU 가속팩 / 구형 CPU 호환팩) 백그라운드 자동 설치
+      ipc<EngineAutoInstallReport>("ensure_recommended_engine_packs")
+        .then((report) => {
+          setEngineAutoStatus(report);
+          if (report.newly_installed_packs.length > 0) {
+            showToast("pass", report.summary_message);
+          } else if (report.failed_packs.length > 0) {
+            showToast("warn", report.summary_message);
+          }
+        })
+        .catch(() => {});
     })();
 
     // 한글 IME 조합 중 단축키 오작동 방지 가드
@@ -117,8 +143,10 @@ export function App() {
     };
   }, [
     setActiveStageNotice,
+    setAutoInstallEngines,
     setBuildProgress,
     setDownloadProgress,
+    setEngineAutoStatus,
     setHeartbeat,
     setModels,
     setProfile,

@@ -9,10 +9,10 @@ use ab_bench::{
     wait_for_ram_recovery, BenchModelResult, BenchReport,
 };
 use ab_core::db::{
-    check_db_integrity, content_hash_str, get_chapter_chunks, get_setting, list_chapters,
-    list_characters, list_global_voices, list_projects_index, merge_characters_tx,
-    seed_demo_fairy_tale, set_setting, undo_last_character_merge_tx, upsert_project_index,
-    DbHandle,
+    check_db_integrity, content_hash_str, get_chapter_chunks, get_project_meta, get_setting,
+    list_chapters, list_characters, list_global_voices, list_projects_index, merge_characters_tx,
+    seed_demo_fairy_tale, set_project_meta, set_setting, undo_last_character_merge_tx,
+    upsert_project_index, DbHandle,
 };
 use ab_core::system_guards::{
     defender_exclusion_powershell_cmd, is_onedrive_managed_path, query_power_status,
@@ -26,14 +26,16 @@ use ab_core::types::{
 };
 use ab_downloader::{
     build_http_client, catalog_engine_packs, delete_model_files, download_and_extract_engine_pack,
-    download_model_spec, dry_run_validate_custom_model, EnginePackInfo,
+    download_model_spec, dry_run_validate_custom_model, recommended_engine_pack_ids,
+    EnginePackInfo,
 };
 use ab_parser::llm_client::{
-    analyze_chapter_with_llm, LlamaServerHandle, LlamaServerLaunchConfig,
+    analyze_chapter_with_llm, analyze_chapter_with_llm_opts, is_translation_requested,
+    LlamaServerHandle, LlamaServerLaunchConfig, LlmAnalysisOptions,
 };
 use ab_parser::{
-    analyze_chapter_rule_based, apply_webnovel_preset, parse_book_files, reflow_hard_wrapped_text,
-    ImportOptions,
+    analyze_chapter_rule_based, normalize_pasted_text_to_book, parse_book_files, ImportOptions,
+    ParsedBook,
 };
 use ab_profiler::evaluate_model_compatibility;
 use ab_tts::{
@@ -66,7 +68,70 @@ fn crisp_backend_for_model(spec: &ModelSpec) -> &'static str {
         "crispasr_qwen3_tts" => "qwen3-tts",
         "crispasr_qwen3_voicedesign" => "qwen3-tts-1.7b-voicedesign",
         "crispasr_kokoro" => "kokoro",
+        "crispasr_qwen3_asr" => "qwen3",
         _ => "cohere_v2",
+    }
+}
+
+fn project_effective_lang(conn: &rusqlite::Connection) -> String {
+    if let Ok(Some(raw)) = get_project_meta(conn, "target_lang") {
+        if let Ok(tl) = serde_json::from_str::<String>(&raw) {
+            if is_translation_requested(&tl) {
+                return tl.trim().to_lowercase();
+            }
+        }
+    }
+    conn.query_row("SELECT lang FROM chunks LIMIT 1", [], |r| r.get::<_, String>(0))
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "ko".to_string())
+}
+
+fn default_anchor_sample_text(lang: &str, display_name: &str) -> String {
+    match lang.trim().to_lowercase().as_str() {
+        "en" => format!(
+            "Hello, this is the reference voice for {}. I will narrate this story clearly and naturally.",
+            display_name
+        ),
+        "ja" => format!(
+            "こんにちは、{}の基準音声です。落ち着いて聞き取りやすい声で物語をお届けします。",
+            display_name
+        ),
+        "zh" => format!(
+            "你好，这是{}的基准声音。我将用清晰自然的声音为您朗读这个故事。",
+            display_name
+        ),
+        "es" => format!(
+            "Hola, esta es la voz de referencia de {}. Narraré esta historia con claridad y naturalidad.",
+            display_name
+        ),
+        "fr" => format!(
+            "Bonjour, voici la voix de référence de {}. Je vais raconter cette histoire avec clarté.",
+            display_name
+        ),
+        "de" => format!(
+            "Hallo, dies ist die Referenzstimme von {}. Ich werde diese Geschichte klar und natürlich vorlesen.",
+            display_name
+        ),
+        _ => format!(
+            "안녕하세요, {}의 기준 목소리입니다. 차분하고 또렷한 발음으로 이야기를 들려드리겠습니다.",
+            display_name
+        ),
+    }
+}
+
+fn fallback_voice_prompt_for_character(c: &CharacterDto) -> String {
+    if !c.voice_prompt.trim().is_empty() {
+        return c.voice_prompt.clone();
+    }
+    match (c.role_type.as_str(), c.gender.as_str(), c.age_band.as_str()) {
+        ("Narrator", _, _) => "Warm, clear, calm audiobook narrator voice with natural pacing".into(),
+        ("SystemVoice", _, _) => "Crisp, neutral, slightly cool electronic announcement voice".into(),
+        (_, "Female", "Child") => "Bright, expressive young girl voice with lively tone".into(),
+        (_, "Male", "Elder") => "Deep, gentle elderly man voice with warm resonance".into(),
+        (_, "Female", _) => "Natural, expressive adult woman voice with clear articulation".into(),
+        (_, "Male", _) => "Steady, resonant adult man voice with natural cadence".into(),
+        _ => "Clear, expressive neutral storytelling voice".into(),
     }
 }
 
@@ -79,6 +144,27 @@ pub struct ProjectDetailsDto {
     pub summary: ProjectSummary,
     pub chapters: Vec<ChapterDto>,
     pub characters: Vec<CharacterDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProjectMarkdownDto {
+    pub source_format: String,
+    pub target_lang: String,
+    pub verbatim_uncensored: bool,
+    pub markdown_preview: String,
+    pub total_chars: usize,
+    pub file_path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EngineAutoInstallReport {
+    pub enabled: bool,
+    pub bundled_cpu_ready: bool,
+    pub recommended_pack_ids: Vec<String>,
+    pub newly_installed_packs: Vec<String>,
+    pub already_installed_packs: Vec<String>,
+    pub failed_packs: Vec<String>,
+    pub summary_message: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -115,6 +201,8 @@ pub struct LlmAnalysisSummary {
     pub chapters_analyzed: usize,
     pub total_chunks: usize,
     pub discovered_characters: usize,
+    pub target_lang: String,
+    pub verbatim_uncensored: bool,
     pub fallback_notice: Option<String>,
 }
 
@@ -510,7 +598,7 @@ pub async fn get_model_catalog(
     let dl_states = state.download_states.read().unwrap().clone();
     let root = state.current_data_root();
 
-    let (default_llm, default_tts, default_anchor, default_asr, default_spk) = {
+    let (default_llm, default_tts, default_asr, default_spk) = {
         let conn = state.global_db.conn.lock().await;
         let get = |k: &str| {
             get_setting(&conn, k)
@@ -521,7 +609,6 @@ pub async fn get_model_catalog(
         (
             get("default_llm_id").unwrap_or_else(|| profile.recommended_models.llm_id.clone()),
             get("default_tts_id").unwrap_or_else(|| profile.recommended_models.tts_id.clone()),
-            get("default_tts_anchor_id").unwrap_or_else(|| "qwen3_17b_anchor".into()),
             get("default_asr_id")
                 .or_else(|| profile.recommended_models.asr_id.clone())
                 .unwrap_or_default(),
@@ -535,8 +622,7 @@ pub async fn get_model_catalog(
         let all_files_exist = state.is_model_files_installed(m);
         let is_default = match m.role {
             ModelRole::LlmAnalysis => m.model_id == default_llm,
-            ModelRole::TtsMain => m.model_id == default_tts,
-            ModelRole::TtsAnchor => m.model_id == default_anchor,
+            ModelRole::TtsMain | ModelRole::TtsAnchor => m.model_id == default_tts,
             ModelRole::AsrVerifier => m.model_id == default_asr,
             ModelRole::SpeakerGuard => m.model_id == default_spk,
         };
@@ -561,6 +647,9 @@ pub async fn get_model_catalog(
             download_size_gb: (m.total_download_size_gb() * 100.0).round() / 100.0,
             min_available_ram_gb: m.min_available_ram_gb,
             requires_nvme: m.requires_nvme,
+            supports_cloning: m.supports_cloning,
+            supports_voice_design: m.supports_voice_design,
+            uncensored_verbatim: m.uncensored_verbatim,
             supported_langs: m.supported_langs.clone(),
             scores: m.scores.clone(),
             tags: m.tags.clone(),
@@ -649,8 +738,7 @@ pub async fn download_model(
             // 방금 설치한 모델을 해당 역할의 기본값으로 자동 연결
             let key = match spec.role {
                 ModelRole::LlmAnalysis => "default_llm_id",
-                ModelRole::TtsMain => "default_tts_id",
-                ModelRole::TtsAnchor => "default_tts_anchor_id",
+                ModelRole::TtsMain | ModelRole::TtsAnchor => "default_tts_id",
                 ModelRole::AsrVerifier => "default_asr_id",
                 ModelRole::SpeakerGuard => "default_speaker_guard_id",
             };
@@ -702,6 +790,162 @@ pub async fn delete_model(state: State<'_, AppState>, model_id: String) -> Resul
 pub async fn list_engine_packs(state: State<'_, AppState>) -> Result<Vec<EnginePackInfo>, String> {
     let engines_root = state.current_data_root().join("engines");
     Ok(catalog_engine_packs(&engines_root))
+}
+
+#[tauri::command]
+pub async fn get_auto_install_engines_setting(state: State<'_, AppState>) -> Result<bool, String> {
+    let conn = state.global_db.conn.lock().await;
+    let saved = get_setting(&conn, "auto_install_engines")
+        .map_err(err_str)?
+        .and_then(|j| serde_json::from_str::<bool>(&j).ok())
+        .unwrap_or(true);
+    Ok(saved)
+}
+
+#[tauri::command]
+pub async fn set_auto_install_engines_setting(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<(), String> {
+    let conn = state.global_db.conn.lock().await;
+    let val = serde_json::to_string(&enabled).map_err(|e| e.to_string())?;
+    set_setting(&conn, "auto_install_engines", &val).map_err(err_str)
+}
+
+/// 사양에 맞는 필수 엔진(GPU CUDA/Vulkan 가속팩 또는 non-AVX2 구형 CPU 호환팩) 자동 검사 및 설치
+/// 기본 CPU 엔진(llama-cpu, crispasr-cpu, ffmpeg)은 설치 파일에 이미 기본 포함됨
+#[tauri::command]
+pub async fn ensure_recommended_engine_packs(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<EngineAutoInstallReport, String> {
+    let enabled = {
+        let conn = state.global_db.conn.lock().await;
+        get_setting(&conn, "auto_install_engines")
+            .ok()
+            .flatten()
+            .and_then(|j| serde_json::from_str::<bool>(&j).ok())
+            .unwrap_or(true)
+    };
+
+    let (_, llama_cpu) = state.resolve_llama_binaries();
+    let (_, crisp_cpu) = state.resolve_crispasr_binaries();
+    let bundled_cpu_ready =
+        state.resolve_ffmpeg().is_some() && llama_cpu.is_some() && crisp_cpu.is_some();
+
+    let profile = state.system_profile.read().unwrap().clone();
+    let policy = *state.compute_policy.read().unwrap();
+    let rec_ids = recommended_engine_pack_ids(&profile, policy);
+
+    let engines_root = state.current_data_root().join("engines");
+    let packs = catalog_engine_packs(&engines_root);
+
+    let mut already_installed_packs = Vec::new();
+    let mut newly_installed_packs = Vec::new();
+    let mut failed_packs = Vec::new();
+
+    if !enabled {
+        for id in &rec_ids {
+            if packs.iter().any(|p| &p.pack_id == id && p.installed) {
+                already_installed_packs.push(id.clone());
+            }
+        }
+        return Ok(EngineAutoInstallReport {
+            enabled: false,
+            bundled_cpu_ready,
+            recommended_pack_ids: rec_ids,
+            newly_installed_packs,
+            already_installed_packs,
+            failed_packs,
+            summary_message: "필수 엔진 자동 설치가 꺼져 있습니다 (설정에서 다시 켤 수 있어요)."
+                .into(),
+        });
+    }
+
+    if rec_ids.is_empty() {
+        return Ok(EngineAutoInstallReport {
+            enabled: true,
+            bundled_cpu_ready,
+            recommended_pack_ids: rec_ids,
+            newly_installed_packs,
+            already_installed_packs,
+            failed_packs,
+            summary_message:
+                "내 PC는 기본 내장 CPU 엔진(llama-cpu · CrispASR CPU · FFmpeg)으로 즉시 실행 준비 완료!"
+                    .into(),
+        });
+    }
+
+    let client = build_http_client(None).map_err(err_str)?;
+    for pack_id in &rec_ids {
+        let Some(pack) = packs.iter().find(|p| &p.pack_id == pack_id).cloned() else {
+            continue;
+        };
+        if pack.installed {
+            already_installed_packs.push(pack.display_name.clone());
+            continue;
+        }
+
+        let cancel = CancellationToken::new();
+        {
+            let mut active = state.active_downloads.lock().await;
+            if active.contains_key(pack_id) {
+                continue;
+            }
+            active.insert(pack_id.clone(), cancel.clone());
+        }
+
+        let app_clone = app.clone();
+        let res = download_and_extract_engine_pack(&client, &pack, &engines_root, &cancel, |ev| {
+            let _ = app_clone.emit(
+                "voxforge-event",
+                AppEvent::ModelDownloadProgress {
+                    model_id: ev.model_id,
+                    downloaded_bytes: ev.downloaded_bytes,
+                    total_bytes: ev.total_bytes,
+                    speed_mbps: ev.speed_mbps,
+                    stage: ev.stage,
+                },
+            );
+        })
+        .await;
+        state.active_downloads.lock().await.remove(pack_id);
+
+        match res {
+            Ok(_) => newly_installed_packs.push(pack.display_name.clone()),
+            Err(e) => {
+                tracing::warn!("사양 맞춤 엔진팩 '{}' 자동 설치 실패: {}", pack_id, e);
+                failed_packs.push(format!("{}: {}", pack.display_name, err_str(e)));
+            }
+        }
+    }
+
+    let summary_message = if !newly_installed_packs.is_empty() && failed_packs.is_empty() {
+        format!(
+            "내 PC 맞춤 필수 엔진 {}종 자동 설치 완료!",
+            newly_installed_packs.len()
+        )
+    } else if newly_installed_packs.is_empty() && failed_packs.is_empty() {
+        format!(
+            "내 PC 맞춤 필수 엔진 {}종이 모두 설치되어 준비 완료되었습니다.",
+            already_installed_packs.len()
+        )
+    } else {
+        format!(
+            "일부 엔진팩 자동 설치 실패 ({}건) — 기본 CPU 엔진은 즉시 사용 가능합니다.",
+            failed_packs.len()
+        )
+    };
+
+    Ok(EngineAutoInstallReport {
+        enabled: true,
+        bundled_cpu_ready,
+        recommended_pack_ids: rec_ids,
+        newly_installed_packs,
+        already_installed_packs,
+        failed_packs,
+        summary_message,
+    })
 }
 
 #[tauri::command]
@@ -759,8 +1003,7 @@ pub async fn set_default_model(
 ) -> Result<(), String> {
     let key = match role {
         ModelRole::LlmAnalysis => "default_llm_id",
-        ModelRole::TtsMain => "default_tts_id",
-        ModelRole::TtsAnchor => "default_tts_anchor_id",
+        ModelRole::TtsMain | ModelRole::TtsAnchor => "default_tts_id",
         ModelRole::AsrVerifier => "default_asr_id",
         ModelRole::SpeakerGuard => "default_speaker_guard_id",
     };
@@ -841,19 +1084,40 @@ pub async fn create_demo_fairy_tale_project(
 
 async fn persist_parsed_book(
     state: &AppState,
-    title: String,
-    author: String,
-    chapters: Vec<ab_parser::ParsedChapter>,
+    book: ParsedBook,
     options: &ImportOptions,
 ) -> Result<ProjectSummary, String> {
     let project_id = format!("proj_{}", &Uuid::new_v4().simple().to_string()[..10]);
     let workspace_dir = state.current_data_root().join("workspaces").join(&project_id);
+    let chapters_md_dir = workspace_dir.join("chapters_md");
     std::fs::create_dir_all(workspace_dir.join("chunks")).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(workspace_dir.join("voices")).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&chapters_md_dir).map_err(|e| e.to_string())?;
+
+    // 정규화 Markdown(.md) 영구 저장 (TXT/EPUB/PDF/MD 공통 중간 포맷)
+    let normalized_md_path = workspace_dir.join("source_normalized.md");
+    let _ = std::fs::write(&normalized_md_path, &book.normalized_markdown);
+    for ch in &book.chapters {
+        let ch_md_path = chapters_md_dir.join(format!("ch{:03}.md", ch.chapter_idx));
+        let md_src = if !ch.markdown_content.trim().is_empty() {
+            &ch.markdown_content
+        } else {
+            &ch.raw_text
+        };
+        let _ = std::fs::write(ch_md_path, md_src);
+    }
 
     let pdb = DbHandle::open_project(&workspace_dir.join("project.sqlite")).map_err(err_str)?;
     {
         let mut conn = pdb.conn.lock().await;
+        let _ = set_project_meta(
+            &conn,
+            "source_format",
+            &serde_json::to_string(&book.source_format).unwrap_or_else(|_| "\"txt\"".into()),
+        );
+        let _ = set_project_meta(&conn, "target_lang", "\"original\"");
+        let _ = set_project_meta(&conn, "verbatim_uncensored", "false");
+
         let tx = conn.transaction().map_err(|e| e.to_string())?;
 
         let defaults = [
@@ -872,7 +1136,7 @@ async fn persist_parsed_book(
             .map_err(|e| e.to_string())?;
         }
 
-        for ch in &chapters {
+        for ch in &book.chapters {
             tx.execute(
                 "INSERT INTO chapters (chapter_idx, title, is_included, source_filename)
                  VALUES (?1, ?2, ?3, ?4)",
@@ -893,11 +1157,12 @@ async fn persist_parsed_book(
                         chunk_id, chapter_idx, seq_idx, lang, speaker_id, speaker_confidence,
                         emotion, is_monologue, continuation, speed_rate, pause_after_ms,
                         display_text, tts_input_text, verify_ref_text, content_hash, status
-                     ) VALUES (?1, ?2, ?3, 'ko', ?4, ?5, ?6, ?7, 0, 1.0, ?8, ?9, ?10, ?11, ?12, ?13)",
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 1.0, ?9, ?10, ?11, ?12, ?13, ?14)",
                     params![
                         cid,
                         ch.chapter_idx,
                         (i + 1) as i32,
+                        line.lang,
                         line.speaker_id,
                         line.speaker_confidence,
                         line.emotion.as_str(),
@@ -918,8 +1183,8 @@ async fn persist_parsed_book(
 
     let summary = ProjectSummary {
         project_id,
-        title,
-        author,
+        title: book.title,
+        author: book.author,
         book_mode: if options.single_narrator {
             BookMode::SingleNarrator.as_str().into()
         } else {
@@ -947,7 +1212,7 @@ pub async fn create_project_from_files(
     let opts = options.unwrap_or_default();
     let pbufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
     let book = parse_book_files(&pbufs, &opts).map_err(err_str)?;
-    persist_parsed_book(&state, book.title, book.author, book.chapters, &opts).await
+    persist_parsed_book(&state, book, &opts).await
 }
 
 #[tauri::command]
@@ -958,54 +1223,170 @@ pub async fn create_project_from_pasted_text(
     options: Option<ImportOptions>,
 ) -> Result<ProjectSummary, String> {
     let opts = options.unwrap_or_default();
-    let reflowed = reflow_hard_wrapped_text(&text);
-    let body = if opts.webnovel_preset {
-        apply_webnovel_preset(&reflowed)
-    } else {
-        reflowed
-    };
-    let ch = ab_parser::ParsedChapter {
-        chapter_idx: 1,
-        title: "1장. 붙여넣은 글".into(),
-        is_included: true,
-        source_filename: None,
-        raw_text: body,
-    };
-    let clean_title = if title.trim().is_empty() {
-        "내 오디오북".into()
-    } else {
-        title.trim().to_string()
-    };
-    persist_parsed_book(&state, clean_title, "직접 입력".into(), vec![ch], &opts).await
+    let book = normalize_pasted_text_to_book(&title, &text, &opts);
+    persist_parsed_book(&state, book, &opts).await
 }
 
-/// Phase 2 실엔진: 설치된 LLM(Qwen3.5 / Qwen4) + llama-server로 챕터 대본을 정밀 화자·감정 재분석
+#[tauri::command]
+pub async fn get_project_source_markdown(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<ProjectMarkdownDto, String> {
+    let workspace_dir = state.current_data_root().join("workspaces").join(&project_id);
+    let md_path = workspace_dir.join("source_normalized.md");
+    let pdb = DbHandle::open_project(&workspace_dir.join("project.sqlite")).map_err(err_str)?;
+
+    let (source_format, target_lang, saved_verbatim) = {
+        let conn = pdb.conn.lock().await;
+        let fmt = get_project_meta(&conn, "source_format")
+            .ok()
+            .flatten()
+            .and_then(|j| serde_json::from_str::<String>(&j).ok())
+            .unwrap_or_else(|| "txt".into());
+        let lang = get_project_meta(&conn, "target_lang")
+            .ok()
+            .flatten()
+            .and_then(|j| serde_json::from_str::<String>(&j).ok())
+            .unwrap_or_else(|| "original".into());
+        let verb = get_project_meta(&conn, "verbatim_uncensored")
+            .ok()
+            .flatten()
+            .and_then(|j| serde_json::from_str::<bool>(&j).ok());
+        (fmt, lang, verb)
+    };
+
+    // Huihui-gemma-4 등 검열제거 모델이 기본 LLM이면 verbatim_uncensored 기본값 자동 ON
+    let default_verbatim = match saved_verbatim {
+        Some(v) => v,
+        None => state
+            .resolve_installed_model_for_role(ModelRole::LlmAnalysis)
+            .await
+            .map(|s| s.uncensored_verbatim)
+            .unwrap_or(false),
+    };
+
+    let full_md = if md_path.exists() {
+        std::fs::read_to_string(&md_path).unwrap_or_default()
+    } else {
+        // 기존(v0.3 이하) 프로젝트 호환: chunks에서 즉석 마크다운 미리보기 생성
+        let conn = pdb.conn.lock().await;
+        let chs = list_chapters(&conn).unwrap_or_default();
+        let mut buf = String::new();
+        for ch in chs {
+            buf.push_str(&format!("## {}\n\n", ch.title));
+            if let Ok(chunks) = get_chapter_chunks(&conn, ch.chapter_idx, false) {
+                for c in chunks {
+                    buf.push_str(&c.display_text);
+                    buf.push_str("\n\n");
+                }
+            }
+        }
+        buf
+    };
+
+    let total_chars = full_md.chars().count();
+    let preview: String = full_md.chars().take(12_000).collect();
+
+    Ok(ProjectMarkdownDto {
+        source_format,
+        target_lang,
+        verbatim_uncensored: default_verbatim,
+        markdown_preview: preview,
+        total_chars,
+        file_path: md_path.to_string_lossy().to_string(),
+    })
+}
+
+#[tauri::command]
+pub async fn set_project_language_options(
+    state: State<'_, AppState>,
+    project_id: String,
+    target_lang: String,
+    verbatim_uncensored: bool,
+) -> Result<(), String> {
+    let workspace_dir = state.current_data_root().join("workspaces").join(&project_id);
+    let pdb = DbHandle::open_project(&workspace_dir.join("project.sqlite")).map_err(err_str)?;
+    let conn = pdb.conn.lock().await;
+    let lang_json = serde_json::to_string(&target_lang).map_err(|e| e.to_string())?;
+    let verb_json = serde_json::to_string(&verbatim_uncensored).map_err(|e| e.to_string())?;
+    set_project_meta(&conn, "target_lang", &lang_json).map_err(err_str)?;
+    set_project_meta(&conn, "verbatim_uncensored", &verb_json).map_err(err_str)?;
+    Ok(())
+}
+
+/// 설치된 책 분석 AI(Huihui-Gemma-4-12B / Qwen3.5 / Qwen4) + llama-server로
+/// 정규화 Markdown(.md) 챕터를 정밀 화자·감정 분석 및 다국어 번역 + 검열 제거 원문 충실 처리
 #[tauri::command]
 pub async fn analyze_project_with_llm(
     app: AppHandle,
     state: State<'_, AppState>,
     project_id: String,
+    target_lang: Option<String>,
+    verbatim_uncensored: Option<bool>,
 ) -> Result<LlmAnalysisSummary, String> {
     let workspace_dir = state.current_data_root().join("workspaces").join(&project_id);
+    let chapters_md_dir = workspace_dir.join("chapters_md");
     let pdb = DbHandle::open_project(&workspace_dir.join("project.sqlite")).map_err(err_str)?;
 
     let llm_spec = state.resolve_installed_model_for_role(ModelRole::LlmAnalysis).await;
     let (gpu_bin, cpu_bin_opt) = state.resolve_llama_binaries();
 
-    let (chapters, existing_chars) = {
+    let single_narrator = {
+        let gconn = state.global_db.conn.lock().await;
+        list_projects_index(&gconn)
+            .ok()
+            .and_then(|list| list.into_iter().find(|p| p.project_id == project_id))
+            .map(|p| p.book_mode == BookMode::SingleNarrator.as_str())
+            .unwrap_or(false)
+    };
+
+    let (chapters, existing_chars, saved_target_lang, saved_verbatim) = {
         let conn = pdb.conn.lock().await;
+        let tl = get_project_meta(&conn, "target_lang")
+            .ok()
+            .flatten()
+            .and_then(|j| serde_json::from_str::<String>(&j).ok())
+            .unwrap_or_else(|| "original".into());
+        let verb = get_project_meta(&conn, "verbatim_uncensored")
+            .ok()
+            .flatten()
+            .and_then(|j| serde_json::from_str::<bool>(&j).ok());
         (
             list_chapters(&conn).map_err(err_str)?,
             list_characters(&conn).map_err(err_str)?,
+            tl,
+            verb,
         )
     };
 
     let (Some(spec), Some(cpu_bin)) = (llm_spec, cpu_bin_opt) else {
         return Err(
-            "설치된 책 분석 AI(LLM) 모델이 없습니다. [모델 허브]에서 Qwen3.5-4B 또는 9B를 내려받거나 현재 규칙 기반 분석 결과를 그대로 사용해 주세요."
+            "설치된 책 분석 AI(LLM) 모델이 없습니다. [모델 허브]에서 Huihui-Gemma-4-12B 또는 Qwen3.5를 내려받거나 현재 규칙 기반 분석 결과를 그대로 사용해 주세요."
                 .into(),
         );
     };
+
+    let eff_target_lang = target_lang
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(saved_target_lang);
+    // Huihui-Gemma-4-12B-abliterated 등 검열 제거 모델 사용 시 기본값으로 본문 그대로/무검열 모드 활성화
+    let eff_verbatim = verbatim_uncensored.unwrap_or_else(|| {
+        if spec.uncensored_verbatim {
+            true
+        } else {
+            saved_verbatim.unwrap_or(false)
+        }
+    });
+
+    {
+        let conn = pdb.conn.lock().await;
+        if let Ok(j) = serde_json::to_string(&eff_target_lang) {
+            let _ = set_project_meta(&conn, "target_lang", &j);
+        }
+        if let Ok(j) = serde_json::to_string(&eff_verbatim) {
+            let _ = set_project_meta(&conn, "verbatim_uncensored", &j);
+        }
+    }
 
     let model_path = state
         .resolve_primary_model_file(&spec)
@@ -1052,17 +1433,28 @@ pub async fn analyze_project_with_llm(
     let mut new_chars_count = 0usize;
     let mut analyzed_chapters = 0usize;
 
+    let import_opts = ImportOptions {
+        single_narrator,
+        ..ImportOptions::default()
+    };
+
     for ch in chapters.iter().filter(|c| c.is_included) {
-        let raw_text = {
+        // 정규화 Markdown(.md) 파일이 있으면 최우선 입력으로 사용 (PDF/EPUB 구조 손실 방지 + 반복 번역 시 원문 기준 유지!)
+        let ch_md_path = chapters_md_dir.join(format!("ch{:03}.md", ch.chapter_idx));
+        let (source_text, is_md) = if ch_md_path.exists() {
+            let s = std::fs::read_to_string(&ch_md_path).unwrap_or_default();
+            (s, true)
+        } else {
             let conn = pdb.conn.lock().await;
             let cur_chunks = get_chapter_chunks(&conn, ch.chapter_idx, false).map_err(err_str)?;
-            cur_chunks
+            let joined = cur_chunks
                 .into_iter()
                 .map(|c| c.display_text)
                 .collect::<Vec<_>>()
-                .join("\n")
+                .join("\n");
+            (joined, false)
         };
-        if raw_text.trim().is_empty() {
+        if source_text.trim().is_empty() {
             continue;
         }
 
@@ -1072,15 +1464,26 @@ pub async fn analyze_project_with_llm(
             AppEvent::LlmPrefillHeartbeat {
                 chapter_idx: ch.chapter_idx,
                 elapsed_sec: 0,
-                phase: "analyzing".into(),
+                phase: if is_translation_requested(&eff_target_lang) {
+                    format!("translating_{}", eff_target_lang)
+                } else {
+                    "analyzing".into()
+                },
             },
         );
 
-        let (lines, _, _) = analyze_chapter_with_llm(
+        let llm_opts = LlmAnalysisOptions {
+            target_lang: eff_target_lang.clone(),
+            verbatim_uncensored: eff_verbatim,
+            source_is_markdown: is_md,
+        };
+
+        let (lines, _, _) = analyze_chapter_with_llm_opts(
             &client,
-            &raw_text,
+            &source_text,
             &active_cast,
-            &ImportOptions::default(),
+            &import_opts,
+            &llm_opts,
             &[],
         )
         .await;
@@ -1131,11 +1534,12 @@ pub async fn analyze_project_with_llm(
                     chunk_id, chapter_idx, seq_idx, lang, speaker_id, speaker_confidence,
                     emotion, is_monologue, continuation, speed_rate, pause_after_ms,
                     display_text, tts_input_text, verify_ref_text, content_hash, status
-                 ) VALUES (?1, ?2, ?3, 'ko', ?4, ?5, ?6, ?7, 0, 1.0, ?8, ?9, ?10, ?11, ?12, ?13)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 1.0, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     cid,
                     ch.chapter_idx,
                     (i + 1) as i32,
+                    line.lang,
                     line.speaker_id,
                     line.speaker_confidence,
                     line.emotion.as_str(),
@@ -1162,6 +1566,8 @@ pub async fn analyze_project_with_llm(
         chapters_analyzed: analyzed_chapters,
         total_chunks,
         discovered_characters: new_chars_count,
+        target_lang: eff_target_lang,
+        verbatim_uncensored: eff_verbatim,
         fallback_notice,
     })
 }
@@ -1181,23 +1587,20 @@ pub async fn generate_character_voice_anchor(
     std::fs::create_dir_all(&voices_dir).map_err(|e| e.to_string())?;
     let pdb = DbHandle::open_project(&workspace_dir.join("project.sqlite")).map_err(err_str)?;
 
-    let char_info = {
+    let (char_info, eff_lang) = {
         let conn = pdb.conn.lock().await;
-        list_characters(&conn)
+        let lang = project_effective_lang(&conn);
+        let ch = list_characters(&conn)
             .map_err(err_str)?
             .into_iter()
             .find(|c| c.canonical_id == canonical_id)
-            .ok_or_else(|| format!("캐릭터 '{}'를 찾을 수 없습니다.", canonical_id))?
+            .ok_or_else(|| format!("캐릭터 '{}'를 찾을 수 없습니다.", canonical_id))?;
+        (ch, lang)
     };
 
     let ref_text = sample_text
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| {
-            format!(
-                "안녕하세요, {}의 기준 목소리입니다. 차분하고 또렷한 발음으로 이야기를 들려드리겠습니다.",
-                char_info.display_name
-            )
-        });
+        .unwrap_or_else(|| default_anchor_sample_text(&eff_lang, &char_info.display_name));
 
     let anchor_spec = state
         .resolve_installed_model_for_role(ModelRole::TtsAnchor)
@@ -1218,7 +1621,7 @@ pub async fn generate_character_voice_anchor(
                 codec_path,
                 voice_dir: Some(voices_dir.clone()),
                 default_voice_file: voice_pack,
-                default_lang: "ko".into(),
+                default_lang: eff_lang.clone(),
                 threads: state.effective_threads(),
                 try_gpu: state.should_try_gpu(),
             })
@@ -1243,7 +1646,7 @@ pub async fn generate_character_voice_anchor(
                     let audio = eng
                         .synthesize(&SynthRequest {
                             text: ref_text.clone(),
-                            lang: "ko".into(),
+                            lang: eff_lang.clone(),
                             speaker_id: canonical_id.clone(),
                             emotion: EmotionTag::Neutral,
                             anchor_wav_path: None,
@@ -1263,7 +1666,7 @@ pub async fn generate_character_voice_anchor(
                     let audio = BuiltinFallbackTtsEngine
                         .synthesize(&SynthRequest {
                             text: ref_text.clone(),
-                            lang: "ko".into(),
+                            lang: eff_lang.clone(),
                             speaker_id: canonical_id.clone(),
                             emotion: EmotionTag::Neutral,
                             anchor_wav_path: None,
@@ -1283,7 +1686,7 @@ pub async fn generate_character_voice_anchor(
             let audio = BuiltinFallbackTtsEngine
                 .synthesize(&SynthRequest {
                     text: ref_text.clone(),
-                    lang: "ko".into(),
+                    lang: eff_lang.clone(),
                     speaker_id: canonical_id.clone(),
                     emotion: EmotionTag::Neutral,
                     anchor_wav_path: None,
@@ -1302,7 +1705,7 @@ pub async fn generate_character_voice_anchor(
         let audio = BuiltinFallbackTtsEngine
             .synthesize(&SynthRequest {
                 text: ref_text.clone(),
-                lang: "ko".into(),
+                lang: eff_lang.clone(),
                 speaker_id: canonical_id.clone(),
                 emotion: EmotionTag::Neutral,
                 anchor_wav_path: None,
@@ -1581,7 +1984,7 @@ pub async fn start_build_pipeline(
         .collect();
 
     let mut all_chunks = Vec::new();
-    {
+    let project_lang = {
         let conn = pdb.conn.lock().await;
         for ch in &included_chapters {
             let mut cs = get_chapter_chunks(&conn, ch.chapter_idx, false).map_err(|e| {
@@ -1590,14 +1993,15 @@ pub async fn start_build_pipeline(
             })?;
             all_chunks.append(&mut cs);
         }
-    }
+        project_effective_lang(&conn)
+    };
 
     let profile = state.system_profile.read().unwrap().clone();
     let threads = state.effective_threads();
     let try_gpu = state.should_try_gpu();
     let (crisp_gpu, crisp_cpu) = state.resolve_crispasr_binaries();
 
-    // 1. 실 TTS 서버 기동 시도 (설치된 TTS 모델 존재 시)
+    // 1. 실 TTS 서버 기동 시도 (설치된 TTS 모델 존재 시 — VoiceDesign 단독 낭독 포함)
     let tts_spec = state.resolve_installed_model_for_role(ModelRole::TtsMain).await;
     let asr_spec = state.resolve_installed_model_for_role(ModelRole::AsrVerifier).await;
     let ws_spec = state.resolve_installed_model_for_role(ModelRole::SpeakerGuard).await;
@@ -1624,7 +2028,7 @@ pub async fn start_build_pipeline(
                 codec_path: state.resolve_model_file_by_role(spec, "codec"),
                 voice_dir: Some(voices_dir.clone()),
                 default_voice_file: state.resolve_model_file_by_role(spec, "voice_pack"),
-                default_lang: "ko".into(),
+                default_lang: project_lang.clone(),
                 threads,
                 try_gpu,
             })
@@ -1673,9 +2077,9 @@ pub async fn start_build_pipeline(
                 if let Ok(srv) = CrispAsrServerHandle::start_adaptive(&CrispAsrLaunchConfig {
                     gpu_binary: crisp_gpu.clone(),
                     cpu_binary: cpu_bin.clone(),
-                    backend: "cohere_v2".into(),
+                    backend: crisp_backend_for_model(spec).to_string(),
                     model_path,
-                    default_lang: "ko".into(),
+                    default_lang: project_lang.clone(),
                     threads: (threads / 2).max(1),
                     try_gpu,
                 })
@@ -1743,9 +2147,7 @@ pub async fn start_build_pipeline(
         let anchor_transcript = char_opt
             .filter(|c| !c.anchor_transcript.is_empty())
             .map(|c| c.anchor_transcript.clone());
-        let voice_prompt = char_opt
-            .filter(|c| !c.voice_prompt.is_empty())
-            .map(|c| c.voice_prompt.clone());
+        let voice_prompt = char_opt.map(fallback_voice_prompt_for_character);
 
         let max_attempts = if is_live_tts && inline_asr.is_some() { 3u32 } else { 1u32 };
         let mut best_pcm_24k: Option<Vec<f32>> = None;
@@ -2055,9 +2457,9 @@ pub async fn start_build_pipeline(
                 CrispAsrServerHandle::start_adaptive(&CrispAsrLaunchConfig {
                     gpu_binary: crisp_gpu.clone(),
                     cpu_binary: cpu_bin.clone(),
-                    backend: "cohere_v2".into(),
+                    backend: crisp_backend_for_model(spec).to_string(),
                     model_path,
-                    default_lang: "ko".into(),
+                    default_lang: project_lang.clone(),
                     threads,
                     try_gpu,
                 })
@@ -2265,26 +2667,43 @@ pub async fn resynth_single_chunk(
     let voices_dir = workspace_dir.join("voices");
     let pdb = DbHandle::open_project(&workspace_dir.join("project.sqlite")).map_err(err_str)?;
 
-    let (chapter_idx, seq_idx, prev_wav, char_opt): (i32, i32, Option<String>, Option<CharacterDto>) =
-    {
+    let (chapter_idx, seq_idx, prev_wav, chunk_lang, char_opt): (
+        i32,
+        i32,
+        Option<String>,
+        String,
+        Option<CharacterDto>,
+    ) = {
         let conn = pdb.conn.lock().await;
         let row = conn
             .query_row(
-                "SELECT chapter_idx, seq_idx, wav_path FROM chunks WHERE chunk_id = ?1",
+                "SELECT chapter_idx, seq_idx, wav_path, lang FROM chunks WHERE chunk_id = ?1",
                 params![input.chunk_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, i32>(0)?,
+                        r.get::<_, i32>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
             )
             .map_err(|e| e.to_string())?;
         let ch = list_characters(&conn)
             .ok()
             .and_then(|list| list.into_iter().find(|c| c.canonical_id == input.speaker_id));
-        (row.0, row.1, row.2, ch)
+        let eff_lang = if row.3.trim().is_empty() {
+            project_effective_lang(&conn)
+        } else {
+            row.3
+        };
+        (row.0, row.1, row.2, eff_lang, ch)
     };
 
     let seed = Utc::now().timestamp_millis() % 100_000;
     let req = SynthRequest {
         text: input.tts_input_text.clone(),
-        lang: "ko".into(),
+        lang: chunk_lang.clone(),
         speaker_id: input.speaker_id.clone(),
         emotion: input.emotion,
         anchor_wav_path: char_opt
@@ -2301,7 +2720,7 @@ pub async fn resynth_single_chunk(
                 .clone()
                 .unwrap_or_else(|| map_supertonic_voice_preset(&c.gender, &c.age_band, 0))
         }),
-        voice_prompt: char_opt.as_ref().map(|c| c.voice_prompt.clone()),
+        voice_prompt: char_opt.as_ref().map(fallback_voice_prompt_for_character),
         seed,
         temperature: 0.65,
         speed_rate: input.speed_rate as f32,
@@ -2319,7 +2738,7 @@ pub async fn resynth_single_chunk(
                 codec_path: state.resolve_model_file_by_role(&spec, "codec"),
                 voice_dir: Some(voices_dir),
                 default_voice_file: state.resolve_model_file_by_role(&spec, "voice_pack"),
-                default_lang: "ko".into(),
+                default_lang: chunk_lang.clone(),
                 threads: state.effective_threads(),
                 try_gpu: state.should_try_gpu(),
             })
@@ -2708,7 +3127,7 @@ pub async fn run_benchmark(
                                 &CrispAsrLaunchConfig {
                                     gpu_binary: crisp_gpu.clone(),
                                     cpu_binary: cpu_bin.clone(),
-                                    backend: "cohere_v2".into(),
+                                    backend: crisp_backend_for_model(spec).to_string(),
                                     model_path,
                                     default_lang: "ko".into(),
                                     threads,

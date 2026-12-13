@@ -3,6 +3,7 @@ import type {
   AppUpdateInfo,
   ComputeDevicePolicy,
   CpuNoiseMode,
+  EngineAutoInstallReport,
   ModelCatalogItem,
   ProjectDetailsDto,
   ProjectSummary,
@@ -37,6 +38,8 @@ interface AppStore {
   expertMode: boolean;
   computePolicy: ComputeDevicePolicy;
   noiseMode: CpuNoiseMode;
+  autoInstallEngines: boolean;
+  engineAutoStatus: EngineAutoInstallReport | null;
   profile: SystemProfile | null;
   liveAvailableRamGb: number | null;
   batteryPct: number | null;
@@ -61,6 +64,8 @@ interface AppStore {
   toggleExpertMode: () => void;
   setComputePolicy: (p: ComputeDevicePolicy) => void;
   setNoiseMode: (m: CpuNoiseMode) => void;
+  setAutoInstallEngines: (enabled: boolean) => void;
+  setEngineAutoStatus: (report: EngineAutoInstallReport | null) => void;
   setProfile: (p: SystemProfile) => void;
   setHeartbeat: (ram: number, bat: number | null, ac: boolean) => void;
   setUpdateInfo: (info: AppUpdateInfo | null) => void;
@@ -86,6 +91,8 @@ export const useAppStore = create<AppStore>((set) => ({
   expertMode: false,
   computePolicy: "Auto",
   noiseMode: "Balanced",
+  autoInstallEngines: true,
+  engineAutoStatus: null,
   profile: null,
   liveAvailableRamGb: null,
   batteryPct: null,
@@ -118,6 +125,8 @@ export const useAppStore = create<AppStore>((set) => ({
   toggleExpertMode: () => set((s) => ({ expertMode: !s.expertMode })),
   setComputePolicy: (computePolicy) => set({ computePolicy }),
   setNoiseMode: (noiseMode) => set({ noiseMode }),
+  setAutoInstallEngines: (autoInstallEngines) => set({ autoInstallEngines }),
+  setEngineAutoStatus: (engineAutoStatus) => set({ engineAutoStatus }),
   setProfile: (profile) =>
     set({
       profile,

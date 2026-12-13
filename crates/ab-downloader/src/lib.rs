@@ -467,6 +467,49 @@ pub fn catalog_engine_packs(engines_root: &Path) -> Vec<EnginePackInfo> {
         .collect()
 }
 
+/// 현재 PC 하드웨어 프로파일 및 연산 정책에 맞춰 자동 설치해야 할 필수 엔진 팩 ID 목록 결정
+/// - 표준 CPU 전용 PC는 앱 번들(llama-cpu, crispasr-cpu, ffmpeg)에 이미 포함 → 빈 목록 반환
+/// - 구형 non-AVX2 CPU → crispasr_legacy_cpu 자동 설치
+/// - NVIDIA CUDA GPU (VRAM 4GB+ 또는 Cuda 정책) → llama_cuda + crispasr_cuda 자동 설치
+/// - AMD/Intel Vulkan GPU (VRAM 4GB+ 또는 Vulkan 정책) → llama_vulkan + crispasr_vulkan 자동 설치
+pub fn recommended_engine_pack_ids(
+    profile: &ab_core::types::SystemProfile,
+    policy: ab_core::types::ComputeDevicePolicy,
+) -> Vec<String> {
+    use ab_core::types::ComputeDevicePolicy;
+
+    if !profile.has_avx2 {
+        return vec!["crispasr_legacy_cpu".to_string()];
+    }
+
+    match policy {
+        ComputeDevicePolicy::CpuOnly => Vec::new(),
+        ComputeDevicePolicy::Cuda => {
+            if profile.gpu.supports_cuda {
+                vec!["llama_cuda".to_string(), "crispasr_cuda".to_string()]
+            } else {
+                Vec::new()
+            }
+        }
+        ComputeDevicePolicy::Vulkan => {
+            if profile.gpu.supports_vulkan {
+                vec!["llama_vulkan".to_string(), "crispasr_vulkan".to_string()]
+            } else {
+                Vec::new()
+            }
+        }
+        ComputeDevicePolicy::Auto => {
+            if profile.gpu.vram_gb >= 4.0 && profile.gpu.supports_cuda {
+                vec!["llama_cuda".to_string(), "crispasr_cuda".to_string()]
+            } else if profile.gpu.vram_gb >= 4.0 && profile.gpu.supports_vulkan {
+                vec!["llama_vulkan".to_string(), "crispasr_vulkan".to_string()]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+}
+
 /// GPU / 구형 CPU 엔진 가속팩 1클릭 다운로드 및 격리 폴더 압축 해제
 pub async fn download_and_extract_engine_pack(
     client: &reqwest::Client,
@@ -713,5 +756,86 @@ mod tests {
         assert!(dest.join("ggml-vulkan.dll").exists());
         assert!(!dest.join("README.txt").exists());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn recommends_required_engine_packs_by_hardware() {
+        use ab_core::types::{
+            ActiveComputeDevice, ComputeDevicePolicy, GpuInfo, GpuVendor, HardwareTier,
+            PipelineMode, RecommendedModels, SystemProfile,
+        };
+        let base = |has_avx2: bool, gpu: GpuInfo| SystemProfile {
+            tier: HardwareTier::TierB,
+            tier_label: "test".into(),
+            physical_cores: 8,
+            safe_inference_threads: 6,
+            has_avx2,
+            has_avx512: false,
+            avx2_warning: !has_avx2,
+            total_ram_gb: 16.0,
+            available_ram_gb: 12.0,
+            ram_bandwidth_gbps: 30.0,
+            is_nvme: true,
+            nvme_iops: 20_000,
+            gpu,
+            recommended_policy: ComputeDevicePolicy::Auto,
+            active_device: ActiveComputeDevice::Cpu,
+            pipeline_mode: PipelineMode::SplitPipeline,
+            gpu_accel_pack_available: false,
+            recommended_models: RecommendedModels {
+                llm_id: "qwen35_9b_q4".into(),
+                tts_id: "supertonic3_onnx".into(),
+                asr_id: None,
+            },
+            drives: vec![],
+            recommended_data_root: "".into(),
+            hardware_fingerprint: "fp".into(),
+        };
+
+        let legacy = base(
+            false,
+            GpuInfo {
+                vendor: GpuVendor::None,
+                name: None,
+                vram_gb: 0.0,
+                supports_cuda: false,
+                supports_vulkan: false,
+            },
+        );
+        assert_eq!(
+            recommended_engine_pack_ids(&legacy, ComputeDevicePolicy::Auto),
+            vec!["crispasr_legacy_cpu"]
+        );
+
+        let cuda = base(
+            true,
+            GpuInfo {
+                vendor: GpuVendor::Nvidia,
+                name: Some("RTX 4060".into()),
+                vram_gb: 8.0,
+                supports_cuda: true,
+                supports_vulkan: true,
+            },
+        );
+        assert_eq!(
+            recommended_engine_pack_ids(&cuda, ComputeDevicePolicy::Auto),
+            vec!["llama_cuda", "crispasr_cuda"]
+        );
+        assert!(recommended_engine_pack_ids(&cuda, ComputeDevicePolicy::CpuOnly).is_empty());
+
+        let vulkan = base(
+            true,
+            GpuInfo {
+                vendor: GpuVendor::Amd,
+                name: Some("RX 7600".into()),
+                vram_gb: 8.0,
+                supports_cuda: false,
+                supports_vulkan: true,
+            },
+        );
+        assert_eq!(
+            recommended_engine_pack_ids(&vulkan, ComputeDevicePolicy::Auto),
+            vec!["llama_vulkan", "crispasr_vulkan"]
+        );
     }
 }

@@ -369,6 +369,25 @@ pub fn list_global_voices(conn: &Connection) -> Result<Vec<GlobalVoiceDto>> {
 
 // --- Project DB helpers ---
 
+pub fn get_project_meta(conn: &Connection, key: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT value_json FROM project_meta WHERE key = ?1",
+            params![key],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+pub fn set_project_meta(conn: &Connection, key: &str, value_json: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO project_meta (key, value_json) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+        params![key, value_json],
+    )?;
+    Ok(())
+}
+
 pub fn list_chapters(conn: &Connection) -> Result<Vec<ChapterDto>> {
     let mut stmt = conn.prepare(
         "SELECT c.chapter_idx, c.title, c.is_included, c.source_filename,

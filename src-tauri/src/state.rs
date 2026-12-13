@@ -263,11 +263,25 @@ impl AppState {
     }
 
     /// 지정된 역할(LLM/TTS/ASR/SpeakerGuard)에서 현재 선택(또는 설치)된 실모델 탐색
+    /// TtsAnchor 요청 시 통합된 TtsMain 중 supports_voice_design=true(예: Qwen3-TTS 1.7B VoiceDesign) 모델을 우선 반환
     pub async fn resolve_installed_model_for_role(&self, role: ModelRole) -> Option<ModelSpec> {
+        let models = self.manifest.read().unwrap().models.clone();
+
+        if role == ModelRole::TtsAnchor {
+            if let Some(vd) = models.iter().find(|m| {
+                (m.role == ModelRole::TtsMain || m.role == ModelRole::TtsAnchor)
+                    && m.supports_voice_design
+                    && self.is_model_files_installed(m)
+            }) {
+                return Some(vd.clone());
+            }
+            return None;
+        }
+
         let setting_key = match role {
             ModelRole::LlmAnalysis => "default_llm_id",
             ModelRole::TtsMain => "default_tts_id",
-            ModelRole::TtsAnchor => "default_tts_anchor_id",
+            ModelRole::TtsAnchor => "default_tts_id",
             ModelRole::AsrVerifier => "default_asr_id",
             ModelRole::SpeakerGuard => "default_speaker_guard_id",
         };
@@ -279,7 +293,6 @@ impl AppState {
                 .and_then(|j| serde_json::from_str::<String>(&j).ok())
         };
 
-        let models = self.manifest.read().unwrap().models.clone();
         if let Some(id) = saved_id {
             if let Some(spec) = models.iter().find(|m| m.model_id == id && m.role == role) {
                 if self.is_model_files_installed(spec) {

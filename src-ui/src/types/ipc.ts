@@ -76,6 +76,9 @@ export interface ModelCatalogItem {
   download_size_gb: number;
   min_available_ram_gb: number;
   requires_nvme: boolean;
+  supports_cloning: boolean;
+  supports_voice_design: boolean;
+  uncensored_verbatim: boolean;
   supported_langs: string[];
   scores: { speed: number; quality: number; ram_burden: number };
   tags: string[];
@@ -135,6 +138,25 @@ export interface ProjectDetailsDto {
   summary: ProjectSummary;
   chapters: ChapterDto[];
   characters: CharacterDto[];
+}
+
+export interface ProjectMarkdownDto {
+  source_format: string;
+  target_lang: string;
+  verbatim_uncensored: boolean;
+  markdown_preview: string;
+  total_chars: number;
+  file_path: string;
+}
+
+export interface EngineAutoInstallReport {
+  enabled: boolean;
+  bundled_cpu_ready: boolean;
+  recommended_pack_ids: string[];
+  newly_installed_packs: string[];
+  already_installed_packs: string[];
+  failed_packs: string[];
+  summary_message: string;
 }
 
 export interface StudioChunkDto {
@@ -231,6 +253,8 @@ export interface LlmAnalysisSummary {
   chapters_analyzed: number;
   total_chunks: number;
   discovered_characters: number;
+  target_lang: string;
+  verbatim_uncensored: boolean;
   fallback_notice: string | null;
 }
 

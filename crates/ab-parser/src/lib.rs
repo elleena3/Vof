@@ -1,9 +1,15 @@
 pub mod llm_client;
+pub mod markdown_pipeline;
 
 use ab_core::db::content_hash_str;
 use ab_core::types::{ChunkStatus, EmotionTag, MathVerbosity};
 use ab_math::{convert_text_math_to_korean, normalize_math_for_verification};
 use anyhow::{bail, Context, Result};
+use markdown_pipeline::{
+    assemble_book_markdown, clean_pdf_markdown, detect_dominant_language,
+    markdown_to_speech_plain_text, resolve_epub_spine_and_meta, split_markdown_into_chapters,
+    strip_xhtml_to_markdown,
+};
 use once_cell::sync::Lazy;
 use quick_xml::events::Event;
 use quick_xml::Reader;
@@ -12,6 +18,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+
+fn default_lang_ko() -> String {
+    "ko".to_string()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImportOptions {
@@ -41,6 +51,8 @@ pub struct ParsedChapter {
     pub is_included: bool,
     pub source_filename: Option<String>,
     pub raw_text: String,
+    #[serde(default)]
+    pub markdown_content: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,10 +61,16 @@ pub struct ParsedBook {
     pub author: String,
     pub chapters: Vec<ParsedChapter>,
     pub warnings: Vec<String>,
+    #[serde(default)]
+    pub source_format: String,
+    #[serde(default)]
+    pub normalized_markdown: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnalyzedLine {
+    #[serde(default = "default_lang_ko")]
+    pub lang: String,
     pub speaker_name: String,
     pub speaker_id: String,
     pub speaker_confidence: f64,
@@ -364,106 +382,161 @@ pub fn parse_epub_file(path: &Path, options: &ImportOptions) -> Result<ParsedBoo
         }
     }
 
-    // 2. HTML/XHTML 파일 자연 정렬 수집
-    let mut html_entries: Vec<String> = Vec::new();
-    for i in 0..archive.len() {
-        let f = archive.by_index(i)?;
-        let name = f.name().to_string();
-        let lower = name.to_lowercase();
-        if (lower.ends_with(".xhtml") || lower.ends_with(".html") || lower.ends_with(".htm"))
-            && !lower.contains("nav.")
-        {
-            html_entries.push(name);
+    // 2. OPF <spine> 실제 읽기 순서 + 제목/저자 메타데이터 우선 추출 (없으면 자연 정렬 폴백)
+    let (meta_title, meta_author, spine_entries) = resolve_epub_spine_and_meta(&mut archive);
+    let html_entries = if !spine_entries.is_empty() {
+        spine_entries
+    } else {
+        let mut fallback: Vec<String> = Vec::new();
+        for i in 0..archive.len() {
+            let f = archive.by_index(i)?;
+            let name = f.name().to_string();
+            let lower = name.to_lowercase();
+            if (lower.ends_with(".xhtml") || lower.ends_with(".html") || lower.ends_with(".htm"))
+                && !lower.contains("nav.")
+            {
+                fallback.push(name);
+            }
         }
-    }
-    html_entries.sort_by_key(|s| natural_sort_key(s));
+        fallback.sort_by_key(|s| natural_sort_key(s));
+        fallback
+    };
 
     let mut chapters = Vec::new();
+    let mut md_sections: Vec<(String, String)> = Vec::new();
     let mut idx = 1i32;
     for entry_name in html_entries {
-        let mut f = archive.by_name(&entry_name)?;
+        let Ok(mut f) = archive.by_name(&entry_name) else {
+            continue;
+        };
         let mut raw_html = String::new();
-        f.read_to_string(&mut raw_html)?;
-        let (title_opt, body) =
-            strip_xhtml_to_text(&raw_html, options.exclude_tables, options.strip_footnotes);
-        let body = body.trim().to_string();
-        if body.chars().count() < 15 {
+        if f.read_to_string(&mut raw_html).is_err() {
+            continue;
+        }
+        let (title_opt, md_body) =
+            strip_xhtml_to_markdown(&raw_html, options.exclude_tables, options.strip_footnotes);
+        let speech_plain = markdown_to_speech_plain_text(&md_body);
+        if speech_plain.chars().count() < 15 {
             continue;
         }
         let ch_title = title_opt.unwrap_or_else(|| format!("{}장", idx));
-        let is_included = !is_front_or_back_matter(&ch_title, &body);
+        let is_included = !is_front_or_back_matter(&ch_title, &speech_plain);
         let processed = if options.webnovel_preset {
-            apply_webnovel_preset(&body)
+            apply_webnovel_preset(&speech_plain)
         } else {
-            body
+            speech_plain
         };
+        md_sections.push((ch_title.clone(), md_body.clone()));
         chapters.push(ParsedChapter {
             chapter_idx: idx,
             title: ch_title,
             is_included,
             source_filename: Some(entry_name),
             raw_text: processed,
+            markdown_content: md_body,
         });
         idx += 1;
     }
 
-    let book_title = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("새 오디오북")
-        .to_string();
+    let book_title = meta_title.unwrap_or_else(|| {
+        path.file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("새 오디오북")
+            .to_string()
+    });
+    let book_author = meta_author.unwrap_or_else(|| "작자 미상".into());
+    let normalized_markdown = assemble_book_markdown(&book_title, &book_author, &md_sections);
 
     Ok(ParsedBook {
         title: book_title,
-        author: "작자 미상".into(),
+        author: book_author,
         chapters,
         warnings: vec![],
+        source_format: "epub".into(),
+        normalized_markdown,
     })
 }
 
-/// 한국어 Adobe CMap 지원 순수 Rust unpdf 기반 PDF 텍스트 추출
+/// 한국어 Adobe CMap 지원 순수 Rust unpdf 기반 PDF → 정규화 Markdown(.md) 변환 및 챕터 자동 분할
 pub fn parse_pdf_file(path: &Path, options: &ImportOptions) -> Result<ParsedBook> {
-    let doc = unpdf::parse_file(path)
-        .map_err(|e| anyhow::anyhow!("PDF 파싱 실패: {}", e))?;
+    let doc = unpdf::parse_file(path).map_err(|e| anyhow::anyhow!("PDF 파싱 실패: {}", e))?;
     let page_count = doc.page_count().max(1);
     let plain = doc.plain_text();
     let non_ws_chars = plain.chars().filter(|c| !c.is_whitespace()).count();
     let avg_per_page = non_ws_chars / page_count as usize;
     if avg_per_page < 20 {
         bail!(
-            "ERR_SCANNED_PDF_UNSUPPORTED: 텍스트가 거의 없는 스캔 PDF입니다 (페이지당 평균 {}자). .txt 또는 .epub 파일을 사용해 주세요.",
+            "ERR_SCANNED_PDF_UNSUPPORTED: 텍스트가 거의 없는 스캔(이미지) PDF입니다 (페이지당 평균 {}자). 텍스트가 포함된 PDF, .epub, .md 또는 .txt 파일을 사용해 주세요.",
             avg_per_page
         );
     }
 
-    let text = if options.webnovel_preset {
-        apply_webnovel_preset(&reflow_hard_wrapped_text(&plain))
+    // 1. unpdf 구조화 Markdown 변환 (빈 출력이거나 문자 손실 > 50% 시 plain_text 폴백)
+    let render_opts =
+        unpdf::RenderOptions::new().with_cleanup_preset(unpdf::CleanupPreset::Aggressive);
+    let rendered_md = unpdf::render::to_markdown(&doc, &render_opts).unwrap_or_default();
+    let md_non_ws = rendered_md.chars().filter(|c| !c.is_whitespace()).count();
+    let raw_md = if md_non_ws >= non_ws_chars / 2 {
+        rendered_md
     } else {
-        reflow_hard_wrapped_text(&plain)
+        plain
     };
+
+    // 2. 반복 머리글·바닥글·페이지 번호 제거 + 줄바꿈 Reflow
+    let cleaned_md = clean_pdf_markdown(&raw_md);
+    let sections = split_markdown_into_chapters(&cleaned_md, "1장. 본문");
+
+    let source_fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_string());
+
+    let mut chapters = Vec::new();
+    let mut md_sections = Vec::new();
+    for (idx, (ch_title, ch_md)) in sections.into_iter().enumerate() {
+        let speech_plain = markdown_to_speech_plain_text(&ch_md);
+        if speech_plain.trim().is_empty() {
+            continue;
+        }
+        let is_included = !is_front_or_back_matter(&ch_title, &speech_plain);
+        let processed = if options.webnovel_preset {
+            apply_webnovel_preset(&speech_plain)
+        } else {
+            speech_plain
+        };
+        md_sections.push((ch_title.clone(), ch_md.clone()));
+        chapters.push(ParsedChapter {
+            chapter_idx: (idx + 1) as i32,
+            title: ch_title,
+            is_included,
+            source_filename: source_fname.clone(),
+            raw_text: processed,
+            markdown_content: ch_md,
+        });
+    }
+
     let book_title = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("PDF 오디오북")
         .to_string();
+    let normalized_markdown = assemble_book_markdown(&book_title, "작자 미상", &md_sections);
 
     Ok(ParsedBook {
         title: book_title,
         author: "작자 미상".into(),
-        chapters: vec![ParsedChapter {
-            chapter_idx: 1,
-            title: "1장. 본문".into(),
-            is_included: true,
-            source_filename: path.file_name().and_then(|s| s.to_str()).map(|s| s.to_string()),
-            raw_text: text,
-        }],
-        warnings: vec![
-            "PDF 텍스트 추출본입니다. 2단계 대본 화면에서 문단과 줄바꿈을 한 번 확인해 주세요.".into(),
-        ],
+        chapters,
+        warnings: vec![format!(
+            "PDF({}페이지)를 정규화 Markdown(.md)으로 자동 변환하고 {}개 챕터로 정리했습니다. 1~2단계에서 내용을 확인해 주세요.",
+            page_count,
+            md_sections.len()
+        )],
+        source_format: "pdf".into(),
+        normalized_markdown,
     })
 }
 
-/// 다중 .txt / .epub / .pdf 통합 임포트
+/// 다중 .txt / .md / .epub / .pdf 통합 임포트 → 모든 형식을 정규화 Markdown(.md)으로 통일
 pub fn parse_book_files(paths: &[PathBuf], options: &ImportOptions) -> Result<ParsedBook> {
     if paths.is_empty() {
         bail!("열 파일이 선택되지 않았습니다.");
@@ -485,8 +558,17 @@ pub fn parse_book_files(paths: &[PathBuf], options: &ImportOptions) -> Result<Pa
     let mut sorted = paths.to_vec();
     natural_sort_paths(&mut sorted);
     let mut chapters = Vec::new();
+    let mut md_sections: Vec<(String, String)> = Vec::new();
     let mut warnings = Vec::new();
-    for (i, p) in sorted.iter().enumerate() {
+    let single_file = sorted.len() == 1;
+    let first_ext = sorted[0]
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("txt")
+        .to_lowercase();
+    let mut next_idx = 1i32;
+
+    for p in &sorted {
         let bytes = std::fs::read(p)?;
         let (decoded, enc_name) = decode_text_bytes(&bytes);
         if enc_name != "UTF-8" {
@@ -496,24 +578,53 @@ pub fn parse_book_files(paths: &[PathBuf], options: &ImportOptions) -> Result<Pa
                 enc_name
             ));
         }
-        let reflowed = reflow_hard_wrapped_text(&decoded);
-        let processed = if options.webnovel_preset {
-            apply_webnovel_preset(&reflowed)
-        } else {
-            reflowed
-        };
-        let title = p
+        let ext = p
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        let is_md = ext == "md" || ext == "markdown";
+        let default_title = p
             .file_stem()
             .and_then(|s| s.to_str())
             .map(|s| s.to_string())
-            .unwrap_or_else(|| format!("{}장", i + 1));
-        chapters.push(ParsedChapter {
-            chapter_idx: (i + 1) as i32,
-            title,
-            is_included: true,
-            source_filename: p.file_name().and_then(|s| s.to_str()).map(|s| s.to_string()),
-            raw_text: processed,
-        });
+            .unwrap_or_else(|| format!("{}장", next_idx));
+        let fname = p.file_name().and_then(|s| s.to_str()).map(|s| s.to_string());
+
+        let md_body = if is_md {
+            decoded.replace("\r\n", "\n").replace('\r', "\n").trim().to_string()
+        } else {
+            clean_pdf_markdown(&decoded)
+        };
+
+        // 단일 .md / .txt 파일에 여러 챕터 헤딩이 있으면 자동 챕터 분할
+        let split_sections = if single_file {
+            split_markdown_into_chapters(&md_body, &default_title)
+        } else {
+            vec![(default_title, md_body)]
+        };
+
+        for (sec_title, sec_md) in split_sections {
+            let speech_plain = markdown_to_speech_plain_text(&sec_md);
+            if speech_plain.trim().is_empty() {
+                continue;
+            }
+            let processed = if options.webnovel_preset {
+                apply_webnovel_preset(&speech_plain)
+            } else {
+                speech_plain
+            };
+            md_sections.push((sec_title.clone(), sec_md.clone()));
+            chapters.push(ParsedChapter {
+                chapter_idx: next_idx,
+                title: sec_title,
+                is_included: true,
+                source_filename: fname.clone(),
+                raw_text: processed,
+                markdown_content: sec_md,
+            });
+            next_idx += 1;
+        }
     }
 
     let title = sorted[0]
@@ -521,13 +632,67 @@ pub fn parse_book_files(paths: &[PathBuf], options: &ImportOptions) -> Result<Pa
         .and_then(|s| s.to_str())
         .unwrap_or("새 오디오북")
         .to_string();
+    let source_format = if first_ext == "md" || first_ext == "markdown" {
+        "md".into()
+    } else {
+        "txt".into()
+    };
+    let normalized_markdown = assemble_book_markdown(&title, "작자 미상", &md_sections);
 
     Ok(ParsedBook {
         title,
         author: "작자 미상".into(),
         chapters,
         warnings,
+        source_format,
+        normalized_markdown,
     })
+}
+
+/// 붙여넣기 텍스트도 정규화 Markdown(.md) 파이프라인을 거치도록 통일
+pub fn normalize_pasted_text_to_book(
+    title: &str,
+    text: &str,
+    options: &ImportOptions,
+) -> ParsedBook {
+    let clean_title = if title.trim().is_empty() {
+        "내 오디오북".to_string()
+    } else {
+        title.trim().to_string()
+    };
+    let md_clean = clean_pdf_markdown(text);
+    let sections = split_markdown_into_chapters(&md_clean, "1장. 붙여넣은 글");
+    let mut chapters = Vec::new();
+    let mut md_sections = Vec::new();
+    for (idx, (ch_title, ch_md)) in sections.into_iter().enumerate() {
+        let speech_plain = markdown_to_speech_plain_text(&ch_md);
+        if speech_plain.trim().is_empty() {
+            continue;
+        }
+        let processed = if options.webnovel_preset {
+            apply_webnovel_preset(&speech_plain)
+        } else {
+            speech_plain
+        };
+        md_sections.push((ch_title.clone(), ch_md.clone()));
+        chapters.push(ParsedChapter {
+            chapter_idx: (idx + 1) as i32,
+            title: ch_title,
+            is_included: true,
+            source_filename: None,
+            raw_text: processed,
+            markdown_content: ch_md,
+        });
+    }
+    let normalized_markdown = assemble_book_markdown(&clean_title, "직접 입력", &md_sections);
+    ParsedBook {
+        title: clean_title,
+        author: "직접 입력".into(),
+        chapters,
+        warnings: vec![],
+        source_format: "pasted".into(),
+        normalized_markdown,
+    }
 }
 
 /// 책 전체 발음 사전 치환 (display_text는 보존, tts_input_text에만 적용)
@@ -616,6 +781,7 @@ pub fn analyze_chapter_rule_based(
     options: &ImportOptions,
     pronunciation_rules: &[(String, String, bool)],
 ) -> Vec<AnalyzedLine> {
+    let detected_lang = detect_dominant_language(chapter_text).to_string();
     let mut out = Vec::new();
     let mut next_pause_override: Option<i32> = None;
 
@@ -641,7 +807,8 @@ pub fn analyze_chapter_rule_based(
 
         let is_dialogue = !options.single_narrator
             && ((para.starts_with('"') && para.ends_with('"'))
-                || (para.starts_with('“') && para.ends_with('”')));
+                || (para.starts_with('“') && para.ends_with('”'))
+                || (para.starts_with('「') && para.ends_with('」')));
 
         let is_monologue = !options.single_narrator
             && ((para.starts_with('\'') && para.ends_with('\''))
@@ -668,14 +835,23 @@ pub fn analyze_chapter_rule_based(
             EmotionTag::Neutral
         };
 
-        let math_converted = convert_text_math_to_korean(para, options.math_verbosity);
+        let math_converted = if detected_lang == "ko" {
+            convert_text_math_to_korean(para, options.math_verbosity)
+        } else {
+            para.to_string()
+        };
         let tts_input = apply_pronunciation_dict(&math_converted, pronunciation_rules);
-        let verify_ref = normalize_math_for_verification(&tts_input);
+        let verify_ref = if detected_lang == "ko" {
+            normalize_math_for_verification(&tts_input)
+        } else {
+            tts_input.clone()
+        };
         let hash = content_hash_str(&tts_input);
 
         let pause_ms = next_pause_override.take().unwrap_or(if is_dialogue { 300 } else { 380 });
 
         out.push(AnalyzedLine {
+            lang: detected_lang.clone(),
             speaker_name: speaker_name.into(),
             speaker_id: speaker_id.into(),
             speaker_confidence: confidence,
@@ -699,7 +875,8 @@ pub fn prosody_group_lines(lines: Vec<AnalyzedLine>) -> Vec<AnalyzedLine> {
     let mut grouped: Vec<AnalyzedLine> = Vec::new();
     for line in lines {
         let should_merge = grouped.last().map_or(false, |prev| {
-            prev.speaker_id == line.speaker_id
+            prev.lang == line.lang
+                && prev.speaker_id == line.speaker_id
                 && prev.emotion == line.emotion
                 && prev.is_monologue == line.is_monologue
                 && prev.is_system_voice == line.is_system_voice
@@ -807,5 +984,23 @@ mod tests {
         assert!(repaired.is_ok() || broken.contains("철수"));
         let valid_trailing = "```json\n{\"lines\": [{\"speaker\": \"철수\",}]}\n```";
         assert!(repair_and_parse_llm_json(valid_trailing).is_ok());
+    }
+
+    #[test]
+    fn markdown_file_import_splits_chapters_and_strips_syntax_for_speech() {
+        let tmp = std::env::temp_dir().join(format!("vof_md_test_{}.md", std::process::id()));
+        let md = "# 프롤로그\n\n**어두운 밤**이었다.\n\n---\n\n\"누구세요?\"\n\n## 제1장 시작\n\n> 빛이 떠올랐다.\n";
+        std::fs::write(&tmp, md).unwrap();
+        let book = parse_book_files(&[tmp.clone()], &ImportOptions::default()).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        assert_eq!(book.source_format, "md");
+        assert_eq!(book.chapters.len(), 2);
+        assert_eq!(book.chapters[0].title, "프롤로그");
+        assert_eq!(book.chapters[1].title, "제1장 시작");
+        assert!(book.chapters[0].raw_text.contains("어두운 밤이었다."));
+        assert!(!book.chapters[0].raw_text.contains("**"));
+        assert!(book.chapters[0].raw_text.contains("__SCENE_PAUSE_1500MS__"));
+        assert!(book.normalized_markdown.contains("## 제1장 시작"));
     }
 }

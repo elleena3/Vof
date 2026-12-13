@@ -98,4 +98,25 @@ mod tests {
             assert!(!exists, "사이드카 프로세스가 Drop 후에도 잔존함");
         }
     }
+
+    #[test]
+    fn models_manifest_deserializes_cleanly_with_v040_models() {
+        let json = include_str!("../../../config/models_manifest.json");
+        let manifest: types::ModelManifest = serde_json::from_str(json).unwrap();
+        let gemma = manifest
+            .models
+            .iter()
+            .find(|m| m.model_id == "huihui_gemma4_12b_abliterated")
+            .expect("Huihui-Gemma-4-12B-abliterated missing");
+        assert!(gemma.uncensored_verbatim);
+        let vd = manifest
+            .models
+            .iter()
+            .find(|m| m.model_id == "qwen3_17b_anchor")
+            .expect("Qwen3-TTS 1.7B VoiceDesign missing");
+        assert_eq!(vd.role, types::ModelRole::TtsMain);
+        assert!(vd.supports_voice_design);
+        assert!(manifest.models.iter().any(|m| m.model_id == "qwen3_asr_06b"));
+        assert!(manifest.models.iter().any(|m| m.model_id == "qwen3_asr_17b"));
+    }
 }
