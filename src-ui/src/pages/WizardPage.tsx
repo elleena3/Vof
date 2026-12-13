@@ -24,8 +24,10 @@ import {
 } from "lucide-react";
 import { useAppStore } from "../stores/appStore";
 import { ipc, isTauriEnv, resolvePlayableAudioUrl } from "../lib/tauri";
+import { defaultVoiceSampleForLang, effectivePreviewLang } from "../lib/voiceSamples";
 import type {
   AnchorGenResult,
+  CachedVoicePreviewEntry,
   EmotionTag,
   ExportMode,
   GlobalVoiceDto,
@@ -36,6 +38,7 @@ import type {
   ProjectMarkdownDto,
   StudioChunkDto,
   VoicePresetOption,
+  VoicePreviewResult,
 } from "../types/ipc";
 
 const VOICE_STYLE_PRESETS: Array<{ label: string; prompt: string }> = [
@@ -128,6 +131,8 @@ export function WizardPage() {
   const [presetDrafts, setPresetDrafts] = useState<Record<string, string>>({});
   const [selectedTtsModelId, setSelectedTtsModelId] = useState<string>("");
   const [activeTtsPresets, setActiveTtsPresets] = useState<VoicePresetOption[]>([]);
+  const [cachedModelPreviews, setCachedModelPreviews] = useState<CachedVoicePreviewEntry[]>([]);
+  const [previewBusyKey, setPreviewBusyKey] = useState<string | null>(null);
   const [globalVoices, setGlobalVoices] = useState<GlobalVoiceDto[]>([]);
   const [anchorBusyId, setAnchorBusyId] = useState<string | null>(null);
   const [sourceMd, setSourceMd] = useState<ProjectMarkdownDto | null>(null);
@@ -193,6 +198,7 @@ export function WizardPage() {
     if (installedTtsModels.length === 0) {
       setSelectedTtsModelId("");
       setActiveTtsPresets([]);
+      setCachedModelPreviews([]);
       return;
     }
     const def =
@@ -207,12 +213,20 @@ export function WizardPage() {
   useEffect(() => {
     if (!selectedTtsModelId) {
       setActiveTtsPresets([]);
+      setCachedModelPreviews([]);
       return;
     }
     ipc<VoicePresetOption[]>("get_tts_model_voice_presets", { modelId: selectedTtsModelId })
       .then(setActiveTtsPresets)
       .catch(() => setActiveTtsPresets([]));
-  }, [selectedTtsModelId]);
+    if (isTauriEnv()) {
+      ipc<CachedVoicePreviewEntry[]>("list_voice_preview_cache", {
+        modelId: selectedTtsModelId,
+      })
+        .then(setCachedModelPreviews)
+        .catch(() => setCachedModelPreviews([]));
+    }
+  }, [selectedTtsModelId, wizardStep]);
 
   useEffect(() => {
     if (wizardStep === 3 && isTauriEnv()) {
@@ -491,6 +505,78 @@ export function WizardPage() {
       showToast("pass", `'${v.display_name}' 목소리를 글로벌 성우 보관함에 저장했습니다.`);
     } catch (e) {
       showToast("error", String(e));
+    }
+  };
+
+  const findCachedPresetSample = (presetId: string): CachedVoicePreviewEntry | undefined => {
+    if (!selectedTtsModel || !presetId) return undefined;
+    const effLang = effectivePreviewLang(targetLang, selectedTtsModel.model_id);
+    const defaultText = defaultVoiceSampleForLang(targetLang, selectedTtsModel.model_id).trim();
+    const lowerPreset = presetId.toLowerCase();
+    // 1) 언어·기본 문장까지 정확히 일치하는 캐시 우선
+    const exact = cachedModelPreviews.find(
+      (e) =>
+        e.model_id === selectedTtsModel.model_id &&
+        (e.preset_slot ?? "").toLowerCase() === lowerPreset &&
+        e.lang.toLowerCase() === effLang &&
+        e.text.trim() === defaultText
+    );
+    if (exact) return exact;
+    // 2) 모델 허브에서 다른 테스트 문장으로 이미 들어본 같은 언어 샘플이 있으면 그대로 즉시 재사용
+    return cachedModelPreviews.find(
+      (e) =>
+        e.model_id === selectedTtsModel.model_id &&
+        (e.preset_slot ?? "").toLowerCase() === lowerPreset &&
+        e.lang.toLowerCase() === effLang
+    );
+  };
+
+  const handleQuickPreviewPreset = async (canonicalId: string, presetId: string) => {
+    if (!selectedTtsModel || !presetId) return;
+    const busyKey = `${canonicalId}:${presetId}`;
+    setPreviewBusyKey(busyKey);
+    try {
+      const cachedHit = findCachedPresetSample(presetId);
+      let res: VoicePreviewResult;
+      if (cachedHit) {
+        res = await ipc<VoicePreviewResult>("play_cached_voice_preview", {
+          cacheKey: cachedHit.cache_key,
+        });
+      } else {
+        const effLang = effectivePreviewLang(targetLang, selectedTtsModel.model_id);
+        const sampleText = defaultVoiceSampleForLang(targetLang, selectedTtsModel.model_id);
+        res = await ipc<VoicePreviewResult>("preview_tts_model_voice", {
+          modelId: selectedTtsModel.model_id,
+          text: sampleText,
+          lang: effLang,
+          presetSlot: presetId,
+          voicePrompt: null,
+          refWavPath: null,
+          refText: null,
+          seed: 42,
+          speedRate: 1.0,
+          forceRegenerate: false,
+        });
+        ipc<CachedVoicePreviewEntry[]>("list_voice_preview_cache", {
+          modelId: selectedTtsModel.model_id,
+        })
+          .then(setCachedModelPreviews)
+          .catch(() => {});
+      }
+      setNowPlaying({
+        url: res.audio_data_url,
+        label: `${res.from_cache ? "⚡ 저장된 성우 샘플" : "🎧 성우 샘플"} · ${res.engine_used} [${presetId}]`,
+      });
+      showToast(
+        "pass",
+        res.from_cache
+          ? `[${presetId}] 저장된 목소리 샘플을 즉시 재생합니다 (AI 재호출 없음)`
+          : `[${presetId}] 샘플 생성·자동 저장 완료 (${(res.elapsed_ms / 1000).toFixed(1)}초)`
+      );
+    } catch (e) {
+      showToast("error", String(e));
+    } finally {
+      setPreviewBusyKey(null);
     }
   };
 
@@ -1168,35 +1254,67 @@ export function WizardPage() {
                       </span>
                     </div>
 
-                    {/* 1) 내장 성우 프리셋 선택기 (Supertonic 3 10성우 / Qwen3 CustomVoice 9성우 / Kokoro) */}
-                    {hasPresetPicker && (
-                      <div className="space-y-1">
-                        <label className="text-[11px] font-bold text-[var(--color-text-secondary)]">
-                          성우 선택 (바꾸고 [이 목소리 적용·듣기]를 누르세요)
-                        </label>
-                        <select
-                          value={currentPreset}
-                          onChange={(e) =>
-                            setPresetDrafts((prev) => ({
-                              ...prev,
-                              [ch.canonical_id]: e.target.value,
-                            }))
-                          }
-                          className="w-full px-2.5 py-2 rounded-lg bg-[var(--color-bg-elevated)] border border-[var(--color-border-strong)] text-xs font-semibold"
-                        >
-                          {activeTtsPresets.map((p) => (
-                            <option key={p.id} value={p.id} className="bg-[#1A1C21]">
-                              {p.label}
-                            </option>
-                          ))}
-                        </select>
-                        {activeTtsPresets.find((p) => p.id === currentPreset) && (
-                          <div className="text-[11px] text-[var(--color-text-muted)]">
-                            {activeTtsPresets.find((p) => p.id === currentPreset)?.description}
+                    {/* 1) 내장 성우 프리셋 선택기 (Supertonic 3 10성우 / Qwen3 CustomVoice 9성우 / Kokoro) + 공유 캐시 즉시 미리듣기 */}
+                    {hasPresetPicker && (() => {
+                      const cachedPreset = findCachedPresetSample(currentPreset);
+                      const isQuickPreviewBusy = previewBusyKey === `${ch.canonical_id}:${currentPreset}`;
+                      return (
+                        <div className="space-y-1">
+                          <label className="text-[11px] font-bold text-[var(--color-text-secondary)]">
+                            성우 선택 (옆 [미리듣기]로 먼저 들어본 뒤 [이 목소리 적용·듣기]로 고정하세요)
+                          </label>
+                          <div className="flex items-center gap-1.5">
+                            <select
+                              value={currentPreset}
+                              onChange={(e) =>
+                                setPresetDrafts((prev) => ({
+                                  ...prev,
+                                  [ch.canonical_id]: e.target.value,
+                                }))
+                              }
+                              className="flex-1 min-w-0 px-2.5 py-2 rounded-lg bg-[var(--color-bg-elevated)] border border-[var(--color-border-strong)] text-xs font-semibold"
+                            >
+                              {activeTtsPresets.map((p) => {
+                                const saved = Boolean(findCachedPresetSample(p.id));
+                                return (
+                                  <option key={p.id} value={p.id} className="bg-[#1A1C21]">
+                                    {p.label}
+                                    {saved ? " [✓ 저장됨]" : ""}
+                                  </option>
+                                );
+                              })}
+                            </select>
+                            <button
+                              type="button"
+                              disabled={isQuickPreviewBusy || isBusy || !currentPreset}
+                              onClick={() => handleQuickPreviewPreset(ch.canonical_id, currentPreset)}
+                              className={`px-2.5 py-2 rounded-lg text-xs font-bold flex items-center gap-1 shrink-0 border disabled:opacity-50 ${
+                                cachedPreset
+                                  ? "bg-[var(--color-status-pass)]/15 text-[var(--color-status-pass)] border-[var(--color-status-pass)]/40 hover:bg-[var(--color-status-pass)]/25"
+                                  : "bg-[var(--color-bg-elevated)] text-[var(--color-text-primary)] border-[var(--color-border-strong)] hover:bg-[var(--color-border-subtle)]"
+                              }`}
+                              title={
+                                cachedPreset
+                                  ? "이미 저장된 샘플이 있어 AI 재호출 없이 0초 즉시 재생됩니다"
+                                  : "이 성우의 샘플 목소리를 생성해 자동 저장 후 바로 들려줍니다"
+                              }
+                            >
+                              <Volume2 className="w-3.5 h-3.5" />
+                              {isQuickPreviewBusy
+                                ? "생성 중..."
+                                : cachedPreset
+                                ? "즉시 듣기"
+                                : "미리듣기"}
+                            </button>
                           </div>
-                        )}
-                      </div>
-                    )}
+                          {activeTtsPresets.find((p) => p.id === currentPreset) && (
+                            <div className="text-[11px] text-[var(--color-text-muted)]">
+                              {activeTtsPresets.find((p) => p.id === currentPreset)?.description}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
 
                     {/* 2) 목소리 묘사 입력 (VoiceDesign / CustomVoice 스타일 / Base 앵커 생성용) */}
                     {(isVoiceDesign || isCustomVoice || isCloneBase || !hasPresetPicker) && (

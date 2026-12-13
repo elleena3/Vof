@@ -1,4 +1,4 @@
-use crate::state::AppState;
+use crate::state::{AppState, WarmPreviewTtsServer};
 use ab_audio::{
     build_or_reuse_chapter_cache, export_project_audiobook, gc_orphan_audio_files,
     immutable_chunk_wav_name, resample_mono, write_wav_f32_mono, INTERNAL_SAMPLE_RATE,
@@ -48,9 +48,10 @@ use ab_parser::{
 };
 use ab_profiler::evaluate_model_compatibility;
 use ab_tts::{
-    decode_wav_bytes_to_f32, encode_f32_to_wav_bytes, escalation_params_for_attempt,
-    map_supertonic_voice_preset, presets_for_tts_backend, split_at_clause_midpoint,
-    CrispAsrTtsLaunchConfig, CrispAsrTtsServer, SynthRequest, TTSEngine, VoicePresetOption,
+    compute_preview_cache_key, decode_wav_bytes_to_f32, encode_f32_to_wav_bytes,
+    escalation_params_for_attempt, map_supertonic_voice_preset, presets_for_tts_backend,
+    split_at_clause_midpoint, CachedVoicePreviewEntry, CrispAsrTtsLaunchConfig, CrispAsrTtsServer,
+    PreviewCacheKeyInput, SynthRequest, TTSEngine, VoicePresetOption, VoicePreviewCacheStore,
 };
 use ab_verifier::wespeaker::{bytes_to_embedding, embedding_to_bytes, WeSpeakerGuard};
 use ab_verifier::{
@@ -345,14 +346,19 @@ pub struct AnchorGenResult {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct VoicePreviewResult {
+    pub cache_key: String,
     pub model_id: String,
     pub wav_path: String,
     pub audio_data_url: String,
     pub engine_used: String,
     pub active_device: String,
     pub preset_used: Option<String>,
+    pub voice_prompt_used: Option<String>,
+    pub seed_used: i64,
     pub elapsed_ms: u64,
     pub duration_ms: i64,
+    pub from_cache: bool,
+    pub created_at: String,
 }
 
 // =========================================================================
@@ -380,6 +386,7 @@ pub async fn set_compute_device_policy(
     policy: ComputeDevicePolicy,
 ) -> Result<(), String> {
     *state.compute_policy.write().unwrap() = policy;
+    state.stop_preview_tts_server().await;
     let conn = state.global_db.conn.lock().await;
     let json = serde_json::to_string(&policy).map_err(|e| e.to_string())?;
     set_setting(&conn, "compute_device_policy", &json).map_err(err_str)
@@ -391,6 +398,7 @@ pub async fn set_cpu_noise_mode(
     mode: CpuNoiseMode,
 ) -> Result<(), String> {
     *state.noise_mode.write().unwrap() = mode;
+    state.stop_preview_tts_server().await;
     let conn = state.global_db.conn.lock().await;
     let json = serde_json::to_string(&mode).map_err(|e| e.to_string())?;
     set_setting(&conn, "cpu_noise_mode", &json).map_err(err_str)
@@ -1017,6 +1025,7 @@ pub async fn cancel_model_download(
 
 #[tauri::command]
 pub async fn delete_model(state: State<'_, AppState>, model_id: String) -> Result<u64, String> {
+    state.stop_preview_tts_server().await;
     let spec = state
         .find_model_spec(&model_id)
         .ok_or_else(|| "모델을 찾을 수 없습니다.".to_string())?;
@@ -1723,6 +1732,7 @@ pub async fn analyze_project_with_llm(
     target_lang: Option<String>,
     verbatim_uncensored: Option<bool>,
 ) -> Result<LlmAnalysisSummary, String> {
+    state.stop_preview_tts_server().await;
     let workspace_dir = state.current_data_root().join("workspaces").join(&project_id);
     let chapters_md_dir = workspace_dir.join("chapters_md");
     let pdb = DbHandle::open_project(&workspace_dir.join("project.sqlite")).map_err(err_str)?;
@@ -2094,7 +2104,145 @@ pub async fn read_audio_data_url(
         .ok_or_else(|| "WAV 오디오 파일을 읽지 못했습니다.".to_string())
 }
 
-/// 모델 허브 · 목소리 테스트: 선택한 로컬 AI 목소리 모델로 즉시 샘플 음성을 생성해 들어봅니다 (Windows 기계음 절대 미사용)
+/// 미리듣기/3단계 성우 캐스팅 공용 워밍업 TTS 합성기
+/// 같은 모델·엔진 설정의 서버가 이미 살아 있으면 모델 재로딩 없이 즉시 재사용합니다.
+#[allow(clippy::too_many_arguments)]
+async fn synthesize_with_warm_preview_tts(
+    app: &AppHandle,
+    state: &AppState,
+    spec: &ModelSpec,
+    backend: &str,
+    model_path: &Path,
+    codec_path: Option<PathBuf>,
+    voice_dir: Option<PathBuf>,
+    default_voice_file: Option<PathBuf>,
+    default_lang: &str,
+    stage_label: &str,
+    req: &SynthRequest,
+) -> Result<(ab_tts::SynthAudio, String), String> {
+    let threads = state.effective_threads();
+    let try_gpu = state.should_try_gpu();
+    let mut guard = state.preview_tts_server.lock().await;
+
+    // 1) 동일 모델의 살아있는 워밍업 서버가 있으면 모델 재로딩 없이 즉시 재사용
+    if let Some(warm) = guard.as_mut() {
+        if warm.matches(
+            &spec.model_id,
+            backend,
+            voice_dir.as_ref(),
+            default_voice_file.as_ref(),
+            threads,
+            try_gpu,
+        ) {
+            let engine = warm.server.engine();
+            let active_device = warm.server.active_device.clone();
+            warm.last_used = std::time::Instant::now();
+            match engine.synthesize(req).await {
+                Ok(audio) => {
+                    warm.last_used = std::time::Instant::now();
+                    return Ok((audio, active_device));
+                }
+                Err(e) => {
+                    if warm.server.is_alive() {
+                        // 서버는 정상이고 입력/합성 오류인 경우 그대로 반환
+                        return Err(err_str(e));
+                    }
+                    // 서버 프로세스가 중간에 죽었으면 정리 후 1회 재기동
+                    tracing::warn!(
+                        "워밍업 TTS 서버({}) 비정상 종료 감지 → 재기동 시도: {}",
+                        spec.model_id,
+                        e
+                    );
+                    guard.take();
+                }
+            }
+        } else {
+            // 다른 모델/설정으로 전환: 기존 워밍업 서버를 먼저 내려 RAM/VRAM 확보
+            guard.take();
+        }
+    }
+
+    // 2) 새 워밍업 서버 기동
+    let (crisp_gpu, crisp_cpu) = state.resolve_crispasr_binaries();
+    let cpu_bin = crisp_cpu.ok_or_else(|| {
+        "CrispASR 음성 엔진 실행 파일(crispasr.exe)을 찾을 수 없습니다. [모델 허브 → 사양 맞춤 자동 설치 점검]을 눌러 주세요."
+            .to_string()
+    })?;
+
+    let server = CrispAsrTtsServer::start_adaptive(&CrispAsrTtsLaunchConfig {
+        gpu_binary: crisp_gpu,
+        cpu_binary: cpu_bin,
+        backend: backend.to_string(),
+        model_path: model_path.to_path_buf(),
+        codec_path,
+        voice_dir: voice_dir.clone(),
+        default_voice_file: default_voice_file.clone(),
+        default_lang: default_lang.to_string(),
+        threads,
+        try_gpu,
+    })
+    .await
+    .map_err(err_str)?;
+
+    if let Some(reason) = &server.fallback_reason {
+        let _ = app.emit(
+            "voxforge-event",
+            AppEvent::ComputeFallbackToCpu {
+                stage: stage_label.into(),
+                reason: reason.clone(),
+            },
+        );
+    }
+
+    let active_device = server.active_device.clone();
+    let engine = server.engine();
+    let synth_res = engine.synthesize(req).await;
+
+    // 서버가 살아 있으면 워밍업 풀에 보관
+    let mut server = server;
+    if server.is_alive() {
+        *guard = Some(WarmPreviewTtsServer {
+            model_id: spec.model_id.clone(),
+            backend: backend.to_string(),
+            voice_dir,
+            default_voice_file,
+            threads,
+            try_gpu,
+            server,
+            last_used: std::time::Instant::now(),
+        });
+    }
+
+    let audio = synth_res.map_err(err_str)?;
+    Ok((audio, active_device))
+}
+
+fn preview_result_from_cached(
+    entry: &CachedVoicePreviewEntry,
+    elapsed_ms: u64,
+) -> Result<VoicePreviewResult, String> {
+    let data_url = wav_file_to_data_url(Path::new(&entry.wav_path))
+        .ok_or_else(|| "저장된 미리듣기 WAV 파일을 읽지 못했습니다.".to_string())?;
+    Ok(VoicePreviewResult {
+        cache_key: entry.cache_key.clone(),
+        model_id: entry.model_id.clone(),
+        wav_path: entry.wav_path.clone(),
+        audio_data_url: data_url,
+        engine_used: entry.engine_used.clone(),
+        active_device: entry.active_device.clone(),
+        preset_used: entry.preset_slot.clone(),
+        voice_prompt_used: entry.voice_prompt.clone(),
+        seed_used: entry.seed,
+        elapsed_ms,
+        duration_ms: entry.duration_ms as i64,
+        from_cache: true,
+        created_at: entry.created_at.clone(),
+    })
+}
+
+/// 모델 허브 · 3단계 공용 목소리 테스트:
+/// 한 번 생성한 샘플은 디스크 영구 캐시(`previews/cache/`)에 자동 저장해 재청취 시 0초 즉시 재생합니다.
+/// Windows 기본 SAPI5 기계음은 절대 사용하지 않습니다.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn preview_tts_model_voice(
@@ -2109,7 +2257,9 @@ pub async fn preview_tts_model_voice(
     ref_text: Option<String>,
     seed: Option<i64>,
     speed_rate: Option<f32>,
+    force_regenerate: Option<bool>,
 ) -> Result<VoicePreviewResult, String> {
+    let t0 = std::time::Instant::now();
     let spec = state
         .find_model_spec(&model_id)
         .ok_or_else(|| format!("모델 '{}'를 찾을 수 없습니다.", model_id))?;
@@ -2122,11 +2272,6 @@ pub async fn preview_tts_model_voice(
     let model_path = state
         .resolve_primary_model_file(&spec)
         .ok_or_else(|| format!("'{}' 모델 파일을 디스크에서 찾을 수 없습니다.", spec.display_name))?;
-    let (crisp_gpu, crisp_cpu) = state.resolve_crispasr_binaries();
-    let cpu_bin = crisp_cpu.ok_or_else(|| {
-        "CrispASR 음성 엔진 실행 파일(crispasr.exe)을 찾을 수 없습니다. [모델 허브 → 사양 맞춤 자동 설치 점검]을 눌러 주세요."
-            .to_string()
-    })?;
 
     let sample_text = if text.trim().is_empty() {
         "안녕하세요. VoxForge 로컬 AI 목소리 테스트입니다. 자연스럽고 또렷한 음색으로 이야기를 들려드립니다."
@@ -2145,28 +2290,64 @@ pub async fn preview_tts_model_voice(
         });
 
     let backend = crisp_backend_for_model(&spec).to_string();
+    let eff_speed = speed_rate.unwrap_or(1.0).clamp(0.6, 1.6);
+    let eff_seed = seed.unwrap_or(42);
+    let ref_wav_clean = ref_wav_path.filter(|s| !s.trim().is_empty());
+    let ref_wav_pathbuf = ref_wav_clean.as_ref().map(PathBuf::from);
+    let ref_text_clean = ref_text.filter(|s| !s.trim().is_empty());
+
     let previews_dir = state.current_data_root().join("previews");
     std::fs::create_dir_all(&previews_dir).map_err(|e| e.to_string())?;
+    let cache_store = VoicePreviewCacheStore::open(&previews_dir).map_err(err_str)?;
+
+    let cache_key = compute_preview_cache_key(&PreviewCacheKeyInput {
+        model_id: &model_id,
+        backend: &backend,
+        lang: &eff_lang,
+        speed_rate: eff_speed,
+        text: &sample_text,
+        preset_slot: preset_slot.as_deref(),
+        voice_prompt: voice_prompt.as_deref(),
+        seed: eff_seed,
+        ref_wav_path: ref_wav_pathbuf.as_deref(),
+        ref_text: ref_text_clean.as_deref(),
+    });
+
+    // 1) 캐시 조회 (force_regenerate=true가 아닌 경우 즉시 반환, AI 호출 0회)
+    if !force_regenerate.unwrap_or(false) {
+        if let Some(cached) = cache_store.get(&cache_key) {
+            return preview_result_from_cached(&cached, t0.elapsed().as_millis() as u64);
+        }
+    }
+
+    // 2) 캐시 미스 또는 강제 재생성 → 워밍업 TTS 서버로 로컬 AI 합성
     let voices_dir = previews_dir.join("refs");
     std::fs::create_dir_all(&voices_dir).map_err(|e| e.to_string())?;
 
     let mut codec_path = state.resolve_model_file_by_role(&spec, "codec");
     let mut default_voice_file = state.resolve_model_file_by_role(&spec, "voice_pack");
     let mut anchor_wav_staged: Option<PathBuf> = None;
-    let mut anchor_tx_used: Option<String> = ref_text.filter(|s| !s.trim().is_empty());
+    let mut anchor_tx_used: Option<String> = ref_text_clean.clone();
 
-    // Qwen3-TTS 0.6B Base: 사용자 참조 WAV가 있으면 voice_dir에 배치, 없으면 공식 기본 보이스팩 자동 확보
     if backend == "qwen3-tts" {
-        if let Some(ref_p) = ref_wav_path.filter(|s| !s.trim().is_empty()) {
-            let src = PathBuf::from(&ref_p);
+        if let Some(src) = ref_wav_pathbuf.as_ref() {
             if !src.exists() {
-                return Err(format!("선택한 참조 WAV 파일을 찾을 수 없습니다: {}", ref_p));
+                return Err(format!(
+                    "선택한 참조 WAV 파일을 찾을 수 없습니다: {}",
+                    src.display()
+                ));
             }
             let tx = anchor_tx_used
                 .clone()
                 .unwrap_or_else(|| "안녕하세요, 기준 목소리 샘플입니다.".to_string());
-            let staged = stage_anchor_into_voice_dir(&voices_dir, &src, &tx, "preview_ref")
-                .map_err(err_str)?;
+            let stem_suffix = &cache_key[cache_key.len().saturating_sub(12)..];
+            let staged = stage_anchor_into_voice_dir(
+                &voices_dir,
+                src,
+                &tx,
+                &format!("preview_ref_{}", stem_suffix),
+            )
+            .map_err(err_str)?;
             anchor_wav_staged = Some(staged);
             anchor_tx_used = Some(tx);
         } else {
@@ -2175,7 +2356,7 @@ pub async fn preview_tts_model_voice(
             }
             if default_voice_file.is_none() {
                 return Err(
-                    "Qwen3-TTS 0.6B Base는 목소리 복제 전용 모델입니다. 테스트하려면 [참조 WAV 선택]으로 3~10초 샘플 음성을 고르거나, 인터넷 연결 상태에서 기본 보이스팩 자동 다운로드가 필요합니다."
+                    "Qwen3-TTS 0.6B Base는 목소리 복제 전용 모델입니다. 테스트하려면 [샘플 WAV 선택]으로 3~10초 샘플 음성을 고르거나, 인터넷 연결 상태에서 기본 보이스팩 자동 다운로드가 필요합니다."
                         .into(),
                 );
             }
@@ -2190,89 +2371,273 @@ pub async fn preview_tts_model_voice(
         }
     }
 
-    let t0 = std::time::Instant::now();
-    let server = CrispAsrTtsServer::start_adaptive(&CrispAsrTtsLaunchConfig {
-        gpu_binary: crisp_gpu,
-        cpu_binary: cpu_bin,
-        backend: backend.clone(),
-        model_path,
+    let synth_seed = if force_regenerate.unwrap_or(false) && !backend.contains("voicedesign") {
+        (Utc::now().timestamp_millis() % 100_000).max(1)
+    } else {
+        eff_seed
+    };
+
+    let (synth_audio, active_device) = synthesize_with_warm_preview_tts(
+        &app,
+        &state,
+        &spec,
+        &backend,
+        &model_path,
         codec_path,
-        voice_dir: Some(voices_dir),
+        Some(voices_dir),
         default_voice_file,
-        default_lang: eff_lang.clone(),
-        threads: state.effective_threads(),
-        try_gpu: state.should_try_gpu(),
-    })
-    .await
-    .map_err(err_str)?;
-
-    if let Some(reason) = &server.fallback_reason {
-        let _ = app.emit(
-            "voxforge-event",
-            AppEvent::ComputeFallbackToCpu {
-                stage: "voice_preview".into(),
-                reason: reason.clone(),
-            },
-        );
-    }
-
-    let eff_seed = seed.unwrap_or_else(|| (Utc::now().timestamp_millis() % 100_000).max(1));
-    let eff_speed = speed_rate.unwrap_or(1.0).clamp(0.6, 1.6);
-    let synth_audio = server
-        .engine()
-        .synthesize(&SynthRequest {
-            text: sample_text,
-            lang: eff_lang,
+        &eff_lang,
+        "voice_preview",
+        &SynthRequest {
+            text: sample_text.clone(),
+            lang: eff_lang.clone(),
             speaker_id: "preview".into(),
             emotion: EmotionTag::Neutral,
             anchor_wav_path: anchor_wav_staged,
             anchor_transcript: anchor_tx_used,
             preset_slot: preset_slot.clone(),
             voice_prompt: voice_prompt.clone(),
-            seed: eff_seed,
+            seed: synth_seed,
             temperature: 0.7,
             speed_rate: eff_speed,
-        })
-        .await
-        .map_err(err_str)?;
+        },
+    )
+    .await?;
 
     let pcm_24k =
         resample_mono(&synth_audio.samples, synth_audio.sample_rate, INTERNAL_SAMPLE_RATE)
             .map_err(err_str)?;
-    let out_wav = previews_dir.join(format!(
-        "preview_{}_{}.wav",
-        model_id,
-        Utc::now().timestamp_millis()
-    ));
+    let out_wav = cache_store.wav_path_for_key(&cache_key);
     let dur_ms = write_wav_f32_mono(&out_wav, &pcm_24k, INTERNAL_SAMPLE_RATE).map_err(err_str)?;
+    let size_bytes = std::fs::metadata(&out_wav).map(|m| m.len()).unwrap_or(0);
     let data_url = wav_file_to_data_url(&out_wav)
         .ok_or_else(|| "생성된 테스트 WAV를 인코딩하지 못했습니다.".to_string())?;
 
-    // 오래된 미리듣기 파일 정리 (최근 20개만 유지)
-    if let Ok(rd) = std::fs::read_dir(&previews_dir) {
-        let mut wavs: Vec<PathBuf> = rd
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("wav"))
-            .collect();
-        wavs.sort();
-        if wavs.len() > 20 {
-            for old in &wavs[..wavs.len() - 20] {
-                let _ = std::fs::remove_file(old);
+    let now_iso = Utc::now().to_rfc3339();
+    let engine_used = format!("{} ({})", spec.display_name, active_device.to_uppercase());
+    let stored_prompt = if backend.contains("voicedesign") || backend.contains("customvoice") {
+        voice_prompt
+            .as_ref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let stored_preset = if backend.contains("supertonic")
+        || backend.contains("customvoice")
+        || backend.contains("kokoro")
+    {
+        preset_slot
+            .as_ref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let ref_wav_name = ref_wav_pathbuf
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_string());
+
+    cache_store
+        .upsert(CachedVoicePreviewEntry {
+            cache_key: cache_key.clone(),
+            model_id: model_id.clone(),
+            backend,
+            preset_slot: stored_preset.clone(),
+            voice_prompt: stored_prompt.clone(),
+            lang: eff_lang,
+            speed_rate: eff_speed,
+            text: sample_text,
+            seed: synth_seed,
+            ref_wav_name,
+            engine_used: engine_used.clone(),
+            active_device: active_device.clone(),
+            wav_path: out_wav.to_string_lossy().to_string(),
+            duration_ms: dur_ms.max(0) as u64,
+            size_bytes,
+            created_at: now_iso.clone(),
+            last_played_at: now_iso.clone(),
+        })
+        .map_err(err_str)?;
+
+    Ok(VoicePreviewResult {
+        cache_key,
+        model_id,
+        wav_path: out_wav.to_string_lossy().to_string(),
+        audio_data_url: data_url,
+        engine_used,
+        active_device,
+        preset_used: stored_preset,
+        voice_prompt_used: stored_prompt,
+        seed_used: synth_seed,
+        elapsed_ms: t0.elapsed().as_millis() as u64,
+        duration_ms: dur_ms,
+        from_cache: false,
+        created_at: now_iso,
+    })
+}
+
+/// 저장된 목소리 미리듣기 캐시 목록 조회 (모델별 또는 전체)
+#[tauri::command]
+pub async fn list_voice_preview_cache(
+    state: State<'_, AppState>,
+    model_id: Option<String>,
+) -> Result<Vec<CachedVoicePreviewEntry>, String> {
+    let previews_dir = state.current_data_root().join("previews");
+    let store = VoicePreviewCacheStore::open(&previews_dir).map_err(err_str)?;
+    Ok(store.list(model_id.as_deref()))
+}
+
+/// 저장된 미리듣기 캐시 항목 0초 즉시 재생
+#[tauri::command]
+pub async fn play_cached_voice_preview(
+    state: State<'_, AppState>,
+    cache_key: String,
+) -> Result<VoicePreviewResult, String> {
+    let t0 = std::time::Instant::now();
+    let previews_dir = state.current_data_root().join("previews");
+    let store = VoicePreviewCacheStore::open(&previews_dir).map_err(err_str)?;
+    let entry = store
+        .get(&cache_key)
+        .ok_or_else(|| "저장된 미리듣기 샘플을 찾을 수 없습니다.".to_string())?;
+    preview_result_from_cached(&entry, t0.elapsed().as_millis() as u64)
+}
+
+/// 목소리 미리듣기 캐시 삭제 (특정 모델 또는 전체)
+#[tauri::command]
+pub async fn clear_voice_preview_cache(
+    state: State<'_, AppState>,
+    model_id: Option<String>,
+) -> Result<u64, String> {
+    let previews_dir = state.current_data_root().join("previews");
+    let store = VoicePreviewCacheStore::open(&previews_dir).map_err(err_str)?;
+    store.clear(model_id.as_deref()).map_err(err_str)
+}
+
+/// 모델 허브 테스트에서 마음에 든 목소리 샘플을 글로벌 성우 보관함에 독립 복사본으로 저장
+#[tauri::command]
+pub async fn save_preview_to_global_voices(
+    state: State<'_, AppState>,
+    cache_key: String,
+    display_name: String,
+    gender: Option<String>,
+) -> Result<GlobalVoiceDto, String> {
+    let previews_dir = state.current_data_root().join("previews");
+    let store = VoicePreviewCacheStore::open(&previews_dir).map_err(err_str)?;
+    let entry = store
+        .get(&cache_key)
+        .ok_or_else(|| "저장할 미리듣기 샘플을 찾을 수 없습니다.".to_string())?;
+    let src_wav = PathBuf::from(&entry.wav_path);
+    if !src_wav.exists() {
+        return Err("미리듣기 WAV 파일이 디스크에 존재하지 않습니다.".into());
+    }
+
+    let voice_id = format!("gv_{}", &Uuid::new_v4().simple().to_string()[..8]);
+    let gv_dir = state.current_data_root().join("global_voices");
+    std::fs::create_dir_all(&gv_dir).map_err(|e| e.to_string())?;
+    let dst_wav = gv_dir.join(format!("{}.wav", voice_id));
+    std::fs::copy(&src_wav, &dst_wav).map_err(|e| format!("성우 WAV 복사 실패: {}", e))?;
+    let _ = std::fs::write(dst_wav.with_extension("txt"), &entry.text);
+
+    // WeSpeaker 256D 임베딩 자동 추출 (설치 시)
+    let has_avx2 = state.system_profile.read().unwrap().has_avx2;
+    let mut emb_blob: Vec<u8> = Vec::new();
+    if has_avx2 {
+        if let Some(ws_spec) = state
+            .resolve_installed_model_for_role(ModelRole::SpeakerGuard)
+            .await
+        {
+            if let Some(ws_path) = state.resolve_primary_model_file(&ws_spec) {
+                if let Ok(raw) = std::fs::read(&dst_wav) {
+                    if let Ok(decoded) = decode_wav_bytes_to_f32(&raw) {
+                        if let Ok(pcm_16k) =
+                            resample_mono(&decoded.samples, decoded.sample_rate, VERIFIER_SAMPLE_RATE)
+                        {
+                            let ort_dir = state.resolve_ort_runtime_dir();
+                            if let Ok(mut guard) =
+                                WeSpeakerGuard::load(&ws_path, &ort_dir, has_avx2)
+                            {
+                                if let Ok(emb) = guard.extract_embedding(&pcm_16k) {
+                                    emb_blob = embedding_to_bytes(&emb);
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 
-    Ok(VoicePreviewResult {
-        model_id,
-        wav_path: out_wav.to_string_lossy().to_string(),
-        audio_data_url: data_url,
-        engine_used: format!("{} ({})", spec.display_name, server.active_device.to_uppercase()),
-        active_device: server.active_device,
-        preset_used: preset_slot,
-        elapsed_ms: t0.elapsed().as_millis() as u64,
-        duration_ms: dur_ms,
+    let final_name = if display_name.trim().is_empty() {
+        format!(
+            "{} {}",
+            entry.engine_used,
+            entry
+                .preset_slot
+                .clone()
+                .unwrap_or_else(|| format!("#{}", entry.seed))
+        )
+    } else {
+        display_name.trim().to_string()
+    };
+    let final_gender = gender
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Neutral".to_string());
+    let age_band = "Adult".to_string();
+    let voice_prompt = entry
+        .voice_prompt
+        .clone()
+        .or_else(|| entry.preset_slot.clone().map(|p| format!("Preset {}", p)))
+        .unwrap_or_else(|| entry.engine_used.clone());
+    let mut tags = vec![entry.model_id.clone(), entry.lang.to_uppercase()];
+    if let Some(p) = &entry.preset_slot {
+        tags.push(p.clone());
+    }
+    let tags_json = serde_json::to_string(&tags).unwrap_or_else(|_| "[]".into());
+    let created_at = Utc::now().to_rfc3339();
+    let dst_wav_str = dst_wav.to_string_lossy().to_string();
+
+    let conn = state.global_db.conn.lock().await;
+    conn.execute(
+        "INSERT INTO global_voices (
+            voice_id, display_name, tags_json, gender, age_band, voice_prompt,
+            anchor_wav_path, anchor_transcript, anchor_embedding, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            voice_id,
+            final_name,
+            tags_json,
+            final_gender,
+            age_band,
+            voice_prompt,
+            dst_wav_str,
+            entry.text,
+            emb_blob,
+            created_at
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+
+    Ok(GlobalVoiceDto {
+        voice_id,
+        display_name: final_name,
+        tags,
+        gender: final_gender,
+        age_band,
+        voice_prompt,
+        anchor_wav_path: dst_wav_str,
+        anchor_transcript: entry.text,
+        created_at,
     })
+}
+
+/// 미리듣기 워밍업 서버 수동 종료 (RAM/VRAM 즉시 반환용)
+#[tauri::command]
+pub async fn release_preview_tts_server(state: State<'_, AppState>) -> Result<(), String> {
+    state.stop_preview_tts_server().await;
+    Ok(())
 }
 
 /// Phase 2 실엔진: 3단계 캐릭터 기준 목소리(앵커 WAV) 생성 + 프리셋/시드 저장 + WeSpeaker 256D 지문 추출 + 잠금
@@ -2342,11 +2707,6 @@ pub async fn generate_character_voice_anchor(
         }
     }
 
-    let (crisp_gpu, crisp_cpu) = state.resolve_crispasr_binaries();
-    let cpu_bin = crisp_cpu.ok_or_else(|| {
-        "CrispASR 음성 엔진(crispasr.exe)을 찾을 수 없습니다. [모델 허브 → 사양 맞춤 자동 설치 점검]을 실행해 주세요."
-            .to_string()
-    })?;
     let model_path = state
         .resolve_primary_model_file(&chosen_spec)
         .ok_or_else(|| format!("'{}' 모델 파일을 찾을 수 없습니다.", chosen_spec.display_name))?;
@@ -2394,7 +2754,7 @@ pub async fn generate_character_voice_anchor(
                 &voices_dir,
                 &existing,
                 &tx,
-                &format!("{}_ref", canonical_id),
+                &format!("{}_ref_{}", canonical_id, Utc::now().timestamp_millis() % 100_000),
             )
             .ok();
         } else {
@@ -2416,34 +2776,19 @@ pub async fn generate_character_voice_anchor(
         voice_prompt.trim().to_string()
     };
 
-    let server = CrispAsrTtsServer::start_adaptive(&CrispAsrTtsLaunchConfig {
-        gpu_binary: crisp_gpu,
-        cpu_binary: cpu_bin,
-        backend: backend.clone(),
-        model_path,
+    // 워밍업 TTS 서버 재사용 (같은 모델로 여러 캐릭터 연속 생성 시 모델 재로딩 제거)
+    let (synth_audio, active_device) = synthesize_with_warm_preview_tts(
+        &app,
+        &state,
+        &chosen_spec,
+        &backend,
+        &model_path,
         codec_path,
-        voice_dir: Some(voices_dir.clone()),
-        default_voice_file: voice_pack,
-        default_lang: eff_lang.clone(),
-        threads: state.effective_threads(),
-        try_gpu: state.should_try_gpu(),
-    })
-    .await
-    .map_err(err_str)?;
-
-    if let Some(reason) = &server.fallback_reason {
-        let _ = app.emit(
-            "voxforge-event",
-            AppEvent::ComputeFallbackToCpu {
-                stage: "voice_anchor".into(),
-                reason: reason.clone(),
-            },
-        );
-    }
-
-    let synth_audio = server
-        .engine()
-        .synthesize(&SynthRequest {
+        Some(voices_dir.clone()),
+        voice_pack,
+        &eff_lang,
+        "voice_anchor",
+        &SynthRequest {
             text: ref_text.clone(),
             lang: eff_lang.clone(),
             speaker_id: canonical_id.clone(),
@@ -2459,14 +2804,14 @@ pub async fn generate_character_voice_anchor(
             seed: eff_seed,
             temperature: 0.7,
             speed_rate: 1.0,
-        })
-        .await
-        .map_err(err_str)?;
+        },
+    )
+    .await?;
 
     let engine_used = format!(
         "{} ({}){}",
         chosen_spec.display_name,
-        server.active_device.to_uppercase(),
+        active_device.to_uppercase(),
         delegated_note
     );
 
@@ -2854,6 +3199,7 @@ pub async fn start_build_pipeline(
     if state.is_busy() {
         return Err("이미 다른 제작 작업이 진행 중입니다.".into());
     }
+    state.stop_preview_tts_server().await;
     state.set_busy(true);
     let cancel = CancellationToken::new();
     *state.build_cancel.lock().await = Some(cancel.clone());
@@ -3624,6 +3970,7 @@ pub async fn resynth_single_chunk(
     state: State<'_, AppState>,
     input: ResynthInput,
 ) -> Result<ResynthResult, String> {
+    state.stop_preview_tts_server().await;
     let workspace_dir = state
         .current_data_root()
         .join("workspaces")
@@ -3968,6 +4315,7 @@ pub async fn run_benchmark(
     model_ids: Vec<String>,
     custom_texts: Option<Vec<String>>,
 ) -> Result<BenchReport, String> {
+    state.stop_preview_tts_server().await;
     let sentences = custom_texts
         .filter(|v| !v.is_empty())
         .unwrap_or_else(golden_korean_sentences);
@@ -4551,6 +4899,7 @@ pub async fn compare_pdf_to_markdown(
     state: State<'_, AppState>,
     req: PdfCompareRequest,
 ) -> Result<Vec<PdfCompareEntry>, String> {
+    state.stop_preview_tts_server().await;
     let pdf_path = PathBuf::from(&req.pdf_path);
     if !pdf_path.exists() {
         return Err(format!("PDF 파일을 찾을 수 없습니다: {}", req.pdf_path));
@@ -4666,6 +5015,7 @@ pub async fn reconvert_project_pdf_with_vision(
     include_image_descriptions: Option<bool>,
     external_cfg: Option<ExternalVisionConfig>,
 ) -> Result<PdfReconvertSummary, String> {
+    state.stop_preview_tts_server().await;
     let workspace_dir = state.current_data_root().join("workspaces").join(&project_id);
     let chapters_md_dir = workspace_dir.join("chapters_md");
     let pdb = DbHandle::open_project(&workspace_dir.join("project.sqlite")).map_err(err_str)?;

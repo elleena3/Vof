@@ -327,14 +327,39 @@ export interface VoicePresetOption {
 }
 
 export interface VoicePreviewResult {
+  cache_key: string;
   model_id: string;
   wav_path: string;
   audio_data_url: string;
   engine_used: string;
   active_device: string;
   preset_used: string | null;
+  voice_prompt_used: string | null;
+  seed_used: number;
   elapsed_ms: number;
   duration_ms: number;
+  from_cache: boolean;
+  created_at: string;
+}
+
+export interface CachedVoicePreviewEntry {
+  cache_key: string;
+  model_id: string;
+  backend: string;
+  preset_slot: string | null;
+  voice_prompt: string | null;
+  lang: string;
+  speed_rate: number;
+  text: string;
+  seed: number;
+  ref_wav_name: string | null;
+  engine_used: string;
+  active_device: string;
+  wav_path: string;
+  duration_ms: number;
+  size_bytes: number;
+  created_at: string;
+  last_played_at: string;
 }
 
 export interface AnchorGenResult {

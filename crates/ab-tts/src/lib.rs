@@ -1,3 +1,9 @@
+pub mod preview_cache;
+pub use preview_cache::{
+    compute_preview_cache_key, CachedVoicePreviewEntry, PreviewCacheKeyInput,
+    VoicePreviewCacheStore, MAX_CACHED_VOICE_PREVIEWS,
+};
+
 use ab_core::process_guard::GuardedChild;
 use ab_core::system_guards::{allocate_ephemeral_loopback_port, generate_session_bearer_token};
 use ab_core::types::EmotionTag;
@@ -462,6 +468,10 @@ impl CrispAsrTtsServer {
             fallback_reason,
             http,
         })
+    }
+
+    pub fn is_alive(&mut self) -> bool {
+        self.child.is_alive()
     }
 
     pub fn peak_ram_mb(&self) -> f64 {

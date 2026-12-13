@@ -17,12 +17,18 @@ import {
   Dices,
   FolderOpen,
   X,
+  RotateCcw,
+  BookmarkPlus,
+  HardDrive,
 } from "lucide-react";
 import { useAppStore } from "../stores/appStore";
 import { ipc, isTauriEnv } from "../lib/tauri";
+import { DEFAULT_VOICE_SAMPLE_BY_LANG } from "../lib/voiceSamples";
 import type {
+  CachedVoicePreviewEntry,
   EngineAutoInstallReport,
   EnginePackInfo,
+  GlobalVoiceDto,
   ModelCatalogItem,
   ModelRole,
   VoicePresetOption,
@@ -65,13 +71,6 @@ const VOICE_DESIGN_CHIPS: Array<{ label: string; prompt: string }> = [
   },
 ];
 
-const TEST_SAMPLE_BY_LANG: Record<string, string> = {
-  ko: "안녕하세요. 다운로드한 로컬 AI 목소리 테스트입니다. 차분하고 자연스러운 억양으로 이야기를 들려드립니다.",
-  en: "Hello. This is a live local AI voice test in VoxForge. I will narrate your story clearly and naturally.",
-  ja: "こんにちは。ダウンロードしたローカルAI音声のテストです。自然で聞き取りやすい声でお届けします。",
-  zh: "你好，这是本地AI语音模型测试。我将用清晰自然的声音为您朗读这段故事。",
-};
-
 export function ModelHubPage() {
   const {
     models,
@@ -91,12 +90,12 @@ export function ModelHubPage() {
   const [showAllPacks, setShowAllPacks] = useState(false);
   const [autoBusy, setAutoBusy] = useState(false);
 
-  // 목소리 모델 테스트 스튜디오 상태
+  // 목소리 모델 테스트 스튜디오 상태 (디스크 영구 캐시 + 워밍업 서버 연동)
   const [testModel, setTestModel] = useState<ModelCatalogItem | null>(null);
   const [testPresets, setTestPresets] = useState<VoicePresetOption[]>([]);
   const [testPresetId, setTestPresetId] = useState<string>("");
   const [testLang, setTestLang] = useState<string>("ko");
-  const [testText, setTestText] = useState<string>(TEST_SAMPLE_BY_LANG.ko);
+  const [testText, setTestText] = useState<string>(DEFAULT_VOICE_SAMPLE_BY_LANG.ko);
   const [testPrompt, setTestPrompt] = useState<string>(VOICE_DESIGN_CHIPS[0].prompt);
   const [testRefWav, setTestRefWav] = useState<string>("");
   const [testRefText, setTestRefText] = useState<string>("");
@@ -104,6 +103,9 @@ export function ModelHubPage() {
   const [testSeed, setTestSeed] = useState<number>(42);
   const [testBusy, setTestBusy] = useState<boolean>(false);
   const [testResult, setTestResult] = useState<VoicePreviewResult | null>(null);
+  const [cachedPreviews, setCachedPreviews] = useState<CachedVoicePreviewEntry[]>([]);
+  const [cachedCountByModel, setCachedCountByModel] = useState<Record<string, number>>({});
+  const [savingGlobal, setSavingGlobal] = useState<boolean>(false);
 
   const reloadModels = async () => {
     const list = await ipc<ModelCatalogItem[]>("get_model_catalog");
@@ -120,20 +122,103 @@ export function ModelHubPage() {
     }
   };
 
+  const reloadAllCachedCounts = async () => {
+    if (!isTauriEnv()) return;
+    try {
+      const all = await ipc<CachedVoicePreviewEntry[]>("list_voice_preview_cache", {
+        modelId: null,
+      });
+      const counts: Record<string, number> = {};
+      for (const item of all) {
+        counts[item.model_id] = (counts[item.model_id] ?? 0) + 1;
+      }
+      setCachedCountByModel(counts);
+    } catch {
+      // ignore
+    }
+  };
+
+  const reloadModelCache = async (modelId: string) => {
+    if (!isTauriEnv()) return;
+    try {
+      const items = await ipc<CachedVoicePreviewEntry[]>("list_voice_preview_cache", {
+        modelId,
+      });
+      setCachedPreviews(items);
+      setCachedCountByModel((prev) => ({ ...prev, [modelId]: items.length }));
+    } catch {
+      setCachedPreviews([]);
+    }
+  };
+
   useEffect(() => {
     reloadPacks();
+    reloadAllCachedCounts();
   }, []);
+
+  const findExactCacheFor = (
+    model: ModelCatalogItem | null,
+    presetId: string,
+    lang: string,
+    text: string,
+    speed: number,
+    prompt: string,
+    seed: number,
+    refWav: string
+  ): CachedVoicePreviewEntry | undefined => {
+    if (!model) return undefined;
+    const normLang = lang.trim().toLowerCase();
+    const normText = text.trim();
+    const normSpeed = Math.round(speed * 100);
+    const isVoiceDesign = model.supports_voice_design;
+    const isCustomVoice = model.backend === "crispasr_qwen3_customvoice";
+    const isPresetOnly =
+      model.backend === "crispasr_supertonic" || model.backend === "crispasr_kokoro";
+    const isCloneBase = model.supports_cloning;
+    const refBaseName = refWav ? refWav.split(/[\\/]/).pop() ?? null : null;
+
+    return cachedPreviews.find((e) => {
+      if (e.model_id !== model.model_id) return false;
+      if (e.lang.toLowerCase() !== normLang) return false;
+      if (Math.round(e.speed_rate * 100) !== normSpeed) return false;
+      if (e.text.trim() !== normText) return false;
+      if (isPresetOnly) {
+        return (e.preset_slot ?? "").toLowerCase() === presetId.toLowerCase();
+      }
+      if (isCustomVoice) {
+        return (
+          (e.preset_slot ?? "").toLowerCase() === presetId.toLowerCase() &&
+          (e.voice_prompt ?? "").trim() === prompt.trim()
+        );
+      }
+      if (isVoiceDesign) {
+        return (e.voice_prompt ?? "").trim() === prompt.trim() && e.seed === seed;
+      }
+      if (isCloneBase) {
+        return (e.ref_wav_name ?? null) === refBaseName;
+      }
+      return true;
+    });
+  };
 
   const openVoiceTestStudio = async (m: ModelCatalogItem) => {
     setTestModel(m);
     setTestResult(null);
     const defaultLang = m.model_id === "kokoro_82m_en" ? "en" : "ko";
     setTestLang(defaultLang);
-    setTestText(TEST_SAMPLE_BY_LANG[defaultLang] ?? TEST_SAMPLE_BY_LANG.ko);
+    setTestText(DEFAULT_VOICE_SAMPLE_BY_LANG[defaultLang] ?? DEFAULT_VOICE_SAMPLE_BY_LANG.ko);
+    setTestSpeed(1.0);
+    // VoiceDesign은 기본 분위기 묘사 제공, CustomVoice는 선택 사항이므로 비워 순수 성우 음색 + 3단계 캐시 공유
+    setTestPrompt(m.supports_voice_design ? VOICE_DESIGN_CHIPS[0].prompt : "");
+    setTestRefWav("");
+    setTestRefText("");
     try {
-      const presets = await ipc<VoicePresetOption[]>("get_tts_model_voice_presets", {
-        modelId: m.model_id,
-      });
+      const [presets] = await Promise.all([
+        ipc<VoicePresetOption[]>("get_tts_model_voice_presets", {
+          modelId: m.model_id,
+        }),
+        reloadModelCache(m.model_id),
+      ]);
       setTestPresets(presets);
       setTestPresetId(presets[0]?.id ?? "");
     } catch {
@@ -142,7 +227,52 @@ export function ModelHubPage() {
     }
   };
 
-  const handleRunVoicePreview = async (overridePreset?: string, overrideSeed?: number) => {
+  const handlePlayCachedEntry = async (entry: CachedVoicePreviewEntry, restoreControls = false) => {
+    if (restoreControls) {
+      if (entry.preset_slot) setTestPresetId(entry.preset_slot);
+      if (entry.voice_prompt != null) setTestPrompt(entry.voice_prompt);
+      setTestLang(entry.lang);
+      setTestSpeed(entry.speed_rate);
+      setTestText(entry.text);
+      setTestSeed(entry.seed);
+    }
+    try {
+      const res = await ipc<VoicePreviewResult>("play_cached_voice_preview", {
+        cacheKey: entry.cache_key,
+      });
+      setTestResult(res);
+      setNowPlaying({
+        url: res.audio_data_url,
+        label: `⚡ 저장된 목소리 · ${res.engine_used}${res.preset_used ? ` [${res.preset_used}]` : ` [#${res.seed_used}]`}`,
+      });
+    } catch (e) {
+      showToast("error", String(e));
+    }
+  };
+
+  const handleSelectPreset = (presetId: string) => {
+    setTestPresetId(presetId);
+    if (!testModel || testBusy) return;
+    const hit = findExactCacheFor(
+      testModel,
+      presetId,
+      testLang,
+      testText,
+      testSpeed,
+      testPrompt,
+      testSeed,
+      testRefWav
+    );
+    if (hit) {
+      handlePlayCachedEntry(hit, false);
+    }
+  };
+
+  const handleRunVoicePreview = async (
+    overridePreset?: string,
+    overrideSeed?: number,
+    forceRegenerate = false
+  ) => {
     if (!testModel) return;
     setTestBusy(true);
     try {
@@ -158,20 +288,67 @@ export function ModelHubPage() {
         refText: testRefText || null,
         seed: usedSeed,
         speedRate: testSpeed,
+        forceRegenerate,
       });
       setTestResult(res);
       setNowPlaying({
         url: res.audio_data_url,
-        label: `🎧 테스트 · ${res.engine_used}${res.preset_used ? ` [${res.preset_used}]` : ""}`,
+        label: `${res.from_cache ? "⚡ 저장된 목소리" : "🎧 테스트"} · ${res.engine_used}${
+          res.preset_used ? ` [${res.preset_used}]` : ""
+        }`,
       });
+      await reloadModelCache(testModel.model_id);
       showToast(
         "pass",
-        `AI 목소리 테스트 생성 완료 (${res.engine_used} · ${(res.elapsed_ms / 1000).toFixed(1)}초 소요)`
+        res.from_cache
+          ? `저장된 목소리 샘플을 즉시 불러왔습니다 (AI 재호출 없음)`
+          : `AI 목소리 생성 및 자동 저장 완료 (${res.engine_used} · ${(res.elapsed_ms / 1000).toFixed(1)}초 소요)`
       );
     } catch (e) {
       showToast("error", String(e));
     } finally {
       setTestBusy(false);
+    }
+  };
+
+  const handleClearModelCache = async () => {
+    if (!testModel) return;
+    try {
+      const freed = await ipc<number>("clear_voice_preview_cache", {
+        modelId: testModel.model_id,
+      });
+      setTestResult(null);
+      await reloadModelCache(testModel.model_id);
+      showToast(
+        "info",
+        `'${testModel.display_name}' 저장된 목소리 샘플을 비웠습니다 (${(freed / 1e6).toFixed(2)} MB 확보).`
+      );
+    } catch (e) {
+      showToast("error", String(e));
+    }
+  };
+
+  const handleSavePreviewToGlobalVoices = async () => {
+    if (!testModel || !testResult) return;
+    setSavingGlobal(true);
+    try {
+      const presetObj = testPresets.find((p) => p.id === testResult.preset_used);
+      const displayName = presetObj
+        ? `${testModel.display_name.split(" ")[0]} · ${presetObj.label}`
+        : `${testModel.display_name.split(" ")[0]} 음색 #${testResult.seed_used}`;
+      const saved = await ipc<GlobalVoiceDto>("save_preview_to_global_voices", {
+        cacheKey: testResult.cache_key,
+        displayName,
+        gender: presetObj?.gender ?? null,
+      });
+      showToast(
+        "pass",
+        `'${saved.display_name}'을(를) 성우 보관함에 저장했습니다! 3단계 캐릭터 설정에서 바로 불러쓸 수 있습니다.`
+      );
+    } catch (e) {
+      showToast("error", String(e));
+    } finally {
+      setSavingGlobal(false);
     }
   };
 
@@ -489,224 +666,389 @@ export function ModelHubPage() {
         </div>
       )}
 
-      {/* 🎧 목소리 AI 모델 테스트 스튜디오 (다운로드한 목소리 모델 즉시 들어보기 · Windows 기계음 제외) */}
-      {testModel && (
-        <section className="p-5 rounded-2xl bg-[var(--color-bg-surface)] border-2 border-[var(--color-accent-500)]/60 shadow-lg space-y-4">
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div>
-              <div className="flex flex-wrap items-center gap-2">
-                <h2 className="text-base font-extrabold flex items-center gap-1.5">
-                  <Volume2 className="w-5 h-5 text-[var(--color-accent-500)]" />
-                  목소리 모델 테스트 · {testModel.display_name}
-                </h2>
-                <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-[var(--color-status-pass)]/15 text-[var(--color-status-pass)]">
-                  로컬 AI 실음성 · Windows 기계음 제외
-                </span>
-              </div>
-              <p className="text-xs text-[var(--color-text-secondary)] mt-1">
-                다운로드한 모델의 성우·톤을 바꿔가며 바로 들어볼 수 있습니다. 마음에 드는 모델은 [기본 지정] 후 3단계에서 캐릭터별로 적용하세요.
-              </p>
-            </div>
-            <button
-              onClick={() => setTestModel(null)}
-              className="px-2.5 py-1.5 rounded-lg bg-[var(--color-bg-elevated)] hover:bg-[var(--color-border-subtle)] text-xs font-semibold flex items-center gap-1"
-            >
-              <X className="w-3.5 h-3.5" /> 테스트 닫기
-            </button>
-          </div>
+      {/* 🎧 목소리 AI 모델 테스트 스튜디오 (한 번 생성한 샘플 자동 저장 · 재청취 0초 즉시 재생 · Windows 기계음 제외) */}
+      {testModel && (() => {
+        const currentExactCache = findExactCacheFor(
+          testModel,
+          testPresetId,
+          testLang,
+          testText,
+          testSpeed,
+          testPrompt,
+          testSeed,
+          testRefWav
+        );
+        const totalCacheBytes = cachedPreviews.reduce((acc, item) => acc + item.size_bytes, 0);
 
-          {/* 1) 내장 성우 프리셋이 있는 모델 (Supertonic 3 10종 / Qwen3 CustomVoice 9종 / Kokoro) */}
-          {testPresets.length > 0 && (
-            <div className="space-y-2">
-              <div className="text-xs font-bold text-[var(--color-text-secondary)]">
-                성우 / 음색 선택 ({testPresets.length}종) — 클릭해서 다른 목소리로 바꿔 들어보세요
-              </div>
-              <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5">
-                {testPresets.map((p) => {
-                  const active = testPresetId === p.id;
-                  return (
-                    <button
-                      key={p.id}
-                      type="button"
-                      onClick={() => setTestPresetId(p.id)}
-                      className={`px-2.5 py-2 rounded-xl border text-left transition ${
-                        active
-                          ? "bg-[var(--color-accent-soft)] border-[var(--color-accent-500)] text-[var(--color-text-primary)]"
-                          : "bg-[var(--color-bg-elevated)] border-[var(--color-border-subtle)] text-[var(--color-text-secondary)] hover:border-[var(--color-border-strong)]"
-                      }`}
-                    >
-                      <div className="text-xs font-bold truncate">{p.label}</div>
-                    </button>
-                  );
-                })}
-              </div>
-              {testPresets.find((p) => p.id === testPresetId) && (
-                <div className="text-[11px] text-[var(--color-text-secondary)] bg-[var(--color-bg-elevated)] px-3 py-1.5 rounded-lg">
-                  💡 {testPresets.find((p) => p.id === testPresetId)?.description}
+        return (
+          <section className="p-5 rounded-2xl bg-[var(--color-bg-surface)] border-2 border-[var(--color-accent-500)]/60 shadow-lg space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-base font-extrabold flex items-center gap-1.5">
+                    <Volume2 className="w-5 h-5 text-[var(--color-accent-500)]" />
+                    목소리 모델 테스트 · {testModel.display_name}
+                  </h2>
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-[var(--color-status-pass)]/15 text-[var(--color-status-pass)]">
+                    로컬 AI 실음성 · Windows 기계음 제외
+                  </span>
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-[var(--color-status-info)]/15 text-[var(--color-status-info)]">
+                    ⚡ 1회 생성 후 자동 저장 · 재청취 즉시 재생
+                  </span>
                 </div>
-              )}
+                <p className="text-xs text-[var(--color-text-secondary)] mt-1">
+                  한 번 생성해 들은 목소리는 자동 저장되어, 다른 성우로 바꿨다가 돌아와도 AI 재호출 없이 즉시 재생됩니다. (3단계 캐스팅 화면과도 자동 공유)
+                </p>
+              </div>
+              <button
+                onClick={() => setTestModel(null)}
+                className="px-2.5 py-1.5 rounded-lg bg-[var(--color-bg-elevated)] hover:bg-[var(--color-border-subtle)] text-xs font-semibold flex items-center gap-1"
+              >
+                <X className="w-3.5 h-3.5" /> 테스트 닫기
+              </button>
             </div>
-          )}
 
-          {/* 2) VoiceDesign / CustomVoice 스타일 묘사 입력 + 빠른 프리셋 칩 */}
-          {(testModel.supports_voice_design ||
-            testModel.backend === "crispasr_qwen3_customvoice") && (
-            <div className="space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <label className="text-xs font-bold text-[var(--color-text-secondary)]">
-                  {testModel.supports_voice_design
-                    ? "목소리 분위기 묘사 (영문/한글 — VoiceDesign이 새 음색 창조)"
-                    : "감정 · 낭독 스타일 지시 (선택 사항)"}
-                </label>
-                {testModel.supports_voice_design && (
-                  <button
-                    type="button"
-                    disabled={testBusy}
-                    onClick={() => {
-                      const nextSeed = Math.floor(Math.random() * 90000) + 1000;
-                      setTestSeed(nextSeed);
-                      handleRunVoicePreview(undefined, nextSeed);
-                    }}
-                    className="px-2.5 py-1 rounded-lg bg-[var(--color-bg-elevated)] hover:bg-[var(--color-border-subtle)] text-[11px] font-bold flex items-center gap-1"
-                  >
-                    <Dices className="w-3.5 h-3.5 text-[var(--color-accent-500)]" />
-                    다른 음색 시드로 바로 뽑기 (#{testSeed})
-                  </button>
+            {/* 1) 내장 성우 프리셋이 있는 모델 (Supertonic 3 10종 / Qwen3 CustomVoice 9종 / Kokoro) */}
+            {testPresets.length > 0 && (
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold text-[var(--color-text-secondary)]">
+                  <span>
+                    성우 / 음색 선택 ({testPresets.length}종) — <b className="text-[var(--color-status-pass)]">✓ 저장됨</b> 표시는 클릭 즉시 0초 재생됩니다
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5">
+                  {testPresets.map((p) => {
+                    const active = testPresetId === p.id;
+                    const exactHit = findExactCacheFor(
+                      testModel,
+                      p.id,
+                      testLang,
+                      testText,
+                      testSpeed,
+                      testPrompt,
+                      testSeed,
+                      testRefWav
+                    );
+                    const hasAnySaved =
+                      exactHit != null ||
+                      cachedPreviews.some(
+                        (e) => (e.preset_slot ?? "").toLowerCase() === p.id.toLowerCase()
+                      );
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() => handleSelectPreset(p.id)}
+                        className={`px-2.5 py-2 rounded-xl border text-left transition space-y-1 ${
+                          active
+                            ? "bg-[var(--color-accent-soft)] border-[var(--color-accent-500)] text-[var(--color-text-primary)]"
+                            : "bg-[var(--color-bg-elevated)] border-[var(--color-border-subtle)] text-[var(--color-text-secondary)] hover:border-[var(--color-border-strong)]"
+                        }`}
+                        title={
+                          exactHit
+                            ? "저장된 샘플이 있습니다 — 클릭하면 즉시 재생됩니다"
+                            : p.description
+                        }
+                      >
+                        <div className="text-xs font-bold truncate">{p.label}</div>
+                        <div className="flex items-center justify-between text-[10px]">
+                          {exactHit ? (
+                            <span className="text-[var(--color-status-pass)] font-bold">
+                              ✓ 저장됨 · 즉시 재생
+                            </span>
+                          ) : hasAnySaved ? (
+                            <span className="text-[var(--color-status-info)] font-semibold">
+                              ● 다른 문장 저장됨
+                            </span>
+                          ) : (
+                            <span className="text-[var(--color-text-muted)]">미생성</span>
+                          )}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+                {testPresets.find((p) => p.id === testPresetId) && (
+                  <div className="text-[11px] text-[var(--color-text-secondary)] bg-[var(--color-bg-elevated)] px-3 py-1.5 rounded-lg">
+                    💡 {testPresets.find((p) => p.id === testPresetId)?.description}
+                  </div>
                 )}
               </div>
-              <div className="flex flex-wrap gap-1.5">
-                {VOICE_DESIGN_CHIPS.map((chip) => (
-                  <button
-                    key={chip.label}
-                    type="button"
-                    onClick={() => setTestPrompt(chip.prompt)}
-                    className={`px-2.5 py-1 rounded-full text-[11px] font-semibold border ${
-                      testPrompt === chip.prompt
-                        ? "bg-[var(--color-accent-500)] text-[#121316] border-[var(--color-accent-500)]"
-                        : "bg-[var(--color-bg-elevated)] border-[var(--color-border-subtle)] text-[var(--color-text-secondary)]"
-                    }`}
-                  >
-                    {chip.label}
-                  </button>
-                ))}
-              </div>
-              <input
-                value={testPrompt}
-                onChange={(e) => setTestPrompt(e.target.value)}
-                placeholder="예: Warm, calm 30s Korean female narrator with soft breathing"
-                className="w-full px-3 py-2 rounded-xl bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)] text-xs outline-none"
-              />
-            </div>
-          )}
+            )}
 
-          {/* 3) Qwen3-TTS 0.6B Base (목소리 복제 모델): 참조 WAV 선택 옵션 */}
-          {testModel.supports_cloning && (
-            <div className="p-3 rounded-xl bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)] space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="text-xs font-bold">
-                  목소리 복제 참조 WAV (비워두면 공식 기본 AI 보이스팩으로 테스트)
-                </div>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={handlePickTestRefWav}
-                    className="px-2.5 py-1 rounded-lg bg-[var(--color-bg-surface)] border border-[var(--color-border-strong)] text-xs font-semibold flex items-center gap-1"
-                  >
-                    <FolderOpen className="w-3.5 h-3.5 text-[var(--color-accent-500)]" />
-                    샘플 WAV 선택
-                  </button>
-                  {testRefWav && (
+            {/* 2) VoiceDesign / CustomVoice 스타일 묘사 입력 + 빠른 프리셋 칩 */}
+            {(testModel.supports_voice_design ||
+              testModel.backend === "crispasr_qwen3_customvoice") && (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs font-bold text-[var(--color-text-secondary)]">
+                    {testModel.supports_voice_design
+                      ? "목소리 분위기 묘사 (영문/한글 — VoiceDesign이 새 음색 창조)"
+                      : "감정 · 낭독 스타일 지시 (선택 사항 · 비워두면 순수 성우 음색)"}
+                  </label>
+                  {testModel.supports_voice_design && (
                     <button
                       type="button"
+                      disabled={testBusy}
                       onClick={() => {
-                        setTestRefWav("");
-                        setTestRefText("");
+                        const nextSeed = Math.floor(Math.random() * 90000) + 1000;
+                        setTestSeed(nextSeed);
+                        handleRunVoicePreview(undefined, nextSeed, false);
                       }}
-                      className="px-2 py-1 rounded-lg bg-[var(--color-bg-surface)] text-[11px]"
+                      className="px-2.5 py-1 rounded-lg bg-[var(--color-bg-elevated)] hover:bg-[var(--color-border-subtle)] text-[11px] font-bold flex items-center gap-1"
                     >
-                      기본팩으로 초기화
+                      <Dices className="w-3.5 h-3.5 text-[var(--color-accent-500)]" />
+                      다른 음색 시드로 새로 뽑기 (#{testSeed})
                     </button>
                   )}
                 </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {testModel.backend === "crispasr_qwen3_customvoice" && (
+                    <button
+                      type="button"
+                      onClick={() => setTestPrompt("")}
+                      className={`px-2.5 py-1 rounded-full text-[11px] font-semibold border ${
+                        testPrompt.trim() === ""
+                          ? "bg-[var(--color-accent-500)] text-[#121316] border-[var(--color-accent-500)]"
+                          : "bg-[var(--color-bg-elevated)] border-[var(--color-border-subtle)] text-[var(--color-text-secondary)]"
+                      }`}
+                    >
+                      기본 톤 (지시 없음)
+                    </button>
+                  )}
+                  {VOICE_DESIGN_CHIPS.map((chip) => (
+                    <button
+                      key={chip.label}
+                      type="button"
+                      onClick={() => setTestPrompt(chip.prompt)}
+                      className={`px-2.5 py-1 rounded-full text-[11px] font-semibold border ${
+                        testPrompt === chip.prompt
+                          ? "bg-[var(--color-accent-500)] text-[#121316] border-[var(--color-accent-500)]"
+                          : "bg-[var(--color-bg-elevated)] border-[var(--color-border-subtle)] text-[var(--color-text-secondary)]"
+                      }`}
+                    >
+                      {chip.label}
+                    </button>
+                  ))}
+                </div>
+                <input
+                  value={testPrompt}
+                  onChange={(e) => setTestPrompt(e.target.value)}
+                  placeholder="예: Warm, calm 30s Korean female narrator with soft breathing"
+                  className="w-full px-3 py-2 rounded-xl bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)] text-xs outline-none"
+                />
               </div>
-              {testRefWav && (
-                <div className="space-y-1.5">
-                  <div className="text-[11px] font-mono text-[var(--color-status-info)] truncate">
-                    선택됨: {testRefWav}
+            )}
+
+            {/* 3) Qwen3-TTS 0.6B Base (목소리 복제 모델): 참조 WAV 선택 옵션 */}
+            {testModel.supports_cloning && (
+              <div className="p-3 rounded-xl bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)] space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs font-bold">
+                    목소리 복제 참조 WAV (비워두면 공식 기본 AI 보이스팩으로 테스트)
                   </div>
-                  <input
-                    value={testRefText}
-                    onChange={(e) => setTestRefText(e.target.value)}
-                    placeholder="참조 WAV 안에서 말하는 실제 대사를 적어주면 복제 정확도가 높아집니다"
-                    className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] text-xs"
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={handlePickTestRefWav}
+                      className="px-2.5 py-1 rounded-lg bg-[var(--color-bg-surface)] border border-[var(--color-border-strong)] text-xs font-semibold flex items-center gap-1"
+                    >
+                      <FolderOpen className="w-3.5 h-3.5 text-[var(--color-accent-500)]" />
+                      샘플 WAV 선택
+                    </button>
+                    {testRefWav && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTestRefWav("");
+                          setTestRefText("");
+                        }}
+                        className="px-2 py-1 rounded-lg bg-[var(--color-bg-surface)] text-[11px]"
+                      >
+                        기본팩으로 초기화
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {testRefWav && (
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] font-mono text-[var(--color-status-info)] truncate">
+                      선택됨: {testRefWav}
+                    </div>
+                    <input
+                      value={testRefText}
+                      onChange={(e) => setTestRefText(e.target.value)}
+                      placeholder="참조 WAV 안에서 말하는 실제 대사를 적어주면 복제 정확도가 높아집니다"
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] text-xs"
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* 언어 · 속도 · 테스트 문장 */}
+            <div className="grid grid-cols-1 md:grid-cols-4 gap-2.5">
+              <select
+                value={testLang}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setTestLang(next);
+                  if (DEFAULT_VOICE_SAMPLE_BY_LANG[next]) {
+                    setTestText(DEFAULT_VOICE_SAMPLE_BY_LANG[next]);
+                  }
+                }}
+                className="px-3 py-2 rounded-xl bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)] text-xs font-semibold"
+              >
+                {testModel.supported_langs.map((lc) => (
+                  <option key={lc} value={lc} className="bg-[#1A1C21]">
+                    언어: {lc.toUpperCase()}
+                  </option>
+                ))}
+              </select>
+              <label className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)] text-xs">
+                <span>속도</span>
+                <input
+                  type="number"
+                  min={0.7}
+                  max={1.4}
+                  step={0.05}
+                  value={testSpeed}
+                  onChange={(e) => setTestSpeed(Number(e.target.value) || 1.0)}
+                  className="w-16 bg-transparent text-right font-mono outline-none"
+                />
+              </label>
+              <input
+                value={testText}
+                onChange={(e) => setTestText(e.target.value)}
+                placeholder="테스트로 읽어볼 문장을 입력하세요"
+                className="md:col-span-2 px-3 py-2 rounded-xl bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)] text-xs outline-none"
+              />
+            </div>
+
+            {/* 실행 버튼 + 재생기 + 성우 보관함 저장 */}
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={testBusy}
+                  onClick={() => handleRunVoicePreview(undefined, undefined, false)}
+                  className={`px-4 py-2.5 rounded-xl font-extrabold text-xs flex items-center gap-1.5 disabled:opacity-50 ${
+                    currentExactCache
+                      ? "bg-[var(--color-status-pass)] text-[#121316]"
+                      : "bg-[var(--color-accent-500)] hover:bg-[var(--color-accent-600)] text-[#121316]"
+                  }`}
+                >
+                  <Play className="w-4 h-4" />
+                  {testBusy
+                    ? "로컬 AI 목소리 생성 중..."
+                    : currentExactCache
+                    ? "⚡ 저장된 목소리 즉시 듣기"
+                    : "▶ AI 목소리 생성 & 자동 저장"}
+                </button>
+
+                {(currentExactCache || testResult) && (
+                  <button
+                    type="button"
+                    disabled={testBusy}
+                    onClick={() => handleRunVoicePreview(undefined, undefined, true)}
+                    className="px-3 py-2.5 rounded-xl bg-[var(--color-bg-elevated)] hover:bg-[var(--color-border-subtle)] border border-[var(--color-border-strong)] text-xs font-bold flex items-center gap-1.5 disabled:opacity-50"
+                    title="저장본 대신 로컬 AI로 방금 조건을 새로 합성해 덮어씁니다"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" /> AI로 새로 생성
+                  </button>
+                )}
+              </div>
+
+              {testResult && (
+                <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[280px]">
+                  <audio
+                    key={`${testResult.cache_key}_${testResult.created_at}`}
+                    controls
+                    src={testResult.audio_data_url}
+                    className="h-8 flex-1 min-w-[180px]"
                   />
+                  <span
+                    className={`px-2 py-1 rounded-lg text-[11px] font-bold shrink-0 ${
+                      testResult.from_cache
+                        ? "bg-[var(--color-status-pass)]/15 text-[var(--color-status-pass)]"
+                        : "bg-[var(--color-accent-soft)] text-[var(--color-accent-500)]"
+                    }`}
+                  >
+                    {testResult.from_cache
+                      ? `⚡ 저장본 즉시 재생 · ${(testResult.duration_ms / 1000).toFixed(1)}초`
+                      : `✨ ${testResult.active_device.toUpperCase()} ${(testResult.elapsed_ms / 1000).toFixed(1)}초 생성 · 자동 저장`}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={savingGlobal}
+                    onClick={handleSavePreviewToGlobalVoices}
+                    className="px-2.5 py-1.5 rounded-lg bg-[var(--color-bg-elevated)] hover:bg-[var(--color-border-subtle)] border border-[var(--color-border-strong)] text-[11px] font-bold flex items-center gap-1 shrink-0 disabled:opacity-50"
+                    title="이 목소리를 글로벌 성우 보관함에 영구 등록해 3단계에서 바로 불러씁니다"
+                  >
+                    <BookmarkPlus className="w-3.5 h-3.5 text-[var(--color-accent-500)]" />
+                    {savingGlobal ? "저장 중..." : "성우함 저장"}
+                  </button>
                 </div>
               )}
             </div>
-          )}
 
-          {/* 언어 · 속도 · 테스트 문장 */}
-          <div className="grid grid-cols-1 md:grid-cols-4 gap-2.5">
-            <select
-              value={testLang}
-              onChange={(e) => {
-                const next = e.target.value;
-                setTestLang(next);
-                if (TEST_SAMPLE_BY_LANG[next]) {
-                  setTestText(TEST_SAMPLE_BY_LANG[next]);
-                }
-              }}
-              className="px-3 py-2 rounded-xl bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)] text-xs font-semibold"
-            >
-              {testModel.supported_langs.map((lc) => (
-                <option key={lc} value={lc} className="bg-[#1A1C21]">
-                  언어: {lc.toUpperCase()}
-                </option>
-              ))}
-            </select>
-            <label className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)] text-xs">
-              <span>속도</span>
-              <input
-                type="number"
-                min={0.7}
-                max={1.4}
-                step={0.05}
-                value={testSpeed}
-                onChange={(e) => setTestSpeed(Number(e.target.value) || 1.0)}
-                className="w-16 bg-transparent text-right font-mono outline-none"
-              />
-            </label>
-            <input
-              value={testText}
-              onChange={(e) => setTestText(e.target.value)}
-              placeholder="테스트로 읽어볼 문장을 입력하세요"
-              className="md:col-span-2 px-3 py-2 rounded-xl bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)] text-xs outline-none"
-            />
-          </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <button
-              type="button"
-              disabled={testBusy}
-              onClick={() => handleRunVoicePreview()}
-              className="px-4 py-2.5 rounded-xl bg-[var(--color-accent-500)] hover:bg-[var(--color-accent-600)] text-[#121316] font-extrabold text-xs flex items-center gap-1.5 disabled:opacity-50"
-            >
-              <Play className="w-4 h-4" />
-              {testBusy ? "로컬 AI 목소리 생성 중..." : "▶ AI 목소리 생성 & 바로 듣기"}
-            </button>
-
-            {testResult && (
-              <div className="flex flex-wrap items-center gap-2.5 flex-1 min-w-[260px]">
-                <audio controls src={testResult.audio_data_url} className="h-8 flex-1 min-w-[200px]" />
-                <span className="text-[11px] font-mono text-[var(--color-status-pass)] shrink-0">
-                  {testResult.active_device.toUpperCase()} · {(testResult.elapsed_ms / 1000).toFixed(1)}초 생성 ·{" "}
-                  {(testResult.duration_ms / 1000).toFixed(1)}초 음성
-                </span>
+            {/* 저장된 목소리 샘플 히스토리 (VoiceDesign 뽑기 기록 + 프리셋 비교 0초 재생 스트립) */}
+            {cachedPreviews.length > 0 && (
+              <div className="pt-3 border-t border-[var(--color-border-subtle)] space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-[11px] font-bold text-[var(--color-text-secondary)] flex items-center gap-1.5">
+                    <HardDrive className="w-3.5 h-3.5 text-[var(--color-status-pass)]" />
+                    이 모델에 저장된 목소리 샘플 ({cachedPreviews.length}건 ·{" "}
+                    {(totalCacheBytes / 1e6).toFixed(2)} MB) — 클릭하면 AI 재호출 없이 즉시 재생
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleClearModelCache}
+                    className="text-[11px] text-[var(--color-text-muted)] hover:text-[var(--color-status-fail)] flex items-center gap-1"
+                  >
+                    <Trash2 className="w-3 h-3" /> 저장 샘플 비우기
+                  </button>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {cachedPreviews.slice(0, 20).map((item) => {
+                    const isCurrent = testResult?.cache_key === item.cache_key;
+                    const primaryLabel = item.preset_slot
+                      ? item.preset_slot
+                      : item.ref_wav_name
+                      ? item.ref_wav_name
+                      : `시드 #${item.seed}`;
+                    const promptHint = item.voice_prompt
+                      ? ` · ${item.voice_prompt.slice(0, 18)}${item.voice_prompt.length > 18 ? "…" : ""}`
+                      : "";
+                    return (
+                      <button
+                        key={item.cache_key}
+                        type="button"
+                        onClick={() => handlePlayCachedEntry(item, true)}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border flex items-center gap-1 transition ${
+                          isCurrent
+                            ? "bg-[var(--color-status-pass)]/20 border-[var(--color-status-pass)] text-[var(--color-text-primary)]"
+                            : "bg-[var(--color-bg-elevated)] border-[var(--color-border-subtle)] text-[var(--color-text-secondary)] hover:border-[var(--color-border-strong)]"
+                        }`}
+                        title={`${item.text} (${item.lang.toUpperCase()} · ${item.speed_rate.toFixed(2)}x)`}
+                      >
+                        <Play className="w-3 h-3 text-[var(--color-status-pass)] shrink-0" />
+                        <span>{primaryLabel}</span>
+                        {promptHint && (
+                          <span className="text-[var(--color-text-muted)]">{promptHint}</span>
+                        )}
+                        <span className="font-mono text-[10px] text-[var(--color-text-muted)]">
+                          {(item.duration_ms / 1000).toFixed(1)}초
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             )}
-          </div>
-        </section>
-      )}
+          </section>
+        );
+      })()}
 
       {/* 모델 카드 그리드 */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -844,9 +1186,14 @@ export function ModelHubPage() {
                               ? "bg-[var(--color-accent-500)] text-[#121316] border-[var(--color-accent-500)]"
                               : "bg-[var(--color-accent-soft)] text-[var(--color-accent-500)] border-[var(--color-accent-500)]/40 hover:bg-[var(--color-accent-500)] hover:text-[#121316]"
                           }`}
-                          title="이 AI 모델의 목소리를 바로 생성해 들어봅니다"
+                          title="이 AI 모델의 목소리를 바로 생성·저장해 들어봅니다"
                         >
                           <Volume2 className="w-3.5 h-3.5" /> 목소리 테스트
+                          {(cachedCountByModel[m.model_id] ?? 0) > 0 && (
+                            <span className="ml-0.5 px-1.5 py-0.2 rounded-full bg-[var(--color-status-pass)]/20 text-[var(--color-status-pass)] text-[10px] font-mono">
+                              {cachedCountByModel[m.model_id]}
+                            </span>
+                          )}
                         </button>
                       )}
                       <button

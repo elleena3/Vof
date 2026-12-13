@@ -4,14 +4,56 @@ use ab_core::types::{
     ComputeDevicePolicy, CpuNoiseMode, ModelInstallState, ModelManifest, ModelRole, ModelSpec,
     SystemProfile,
 };
+use ab_tts::CrispAsrTtsServer;
 use anyhow::Result;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::RwLock;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 pub const DEFAULT_MANIFEST_JSON: &str = include_str!("../../config/models_manifest.json");
+
+/// 모델 허브 목소리 테스트 · 3단계 성우 캐스팅용 상주 TTS 워밍업 서버
+/// 같은 모델의 여러 성우(F1~M5 등)를 연속 생성할 때 모델 재로딩 시간을 제거합니다.
+pub struct WarmPreviewTtsServer {
+    pub model_id: String,
+    pub backend: String,
+    pub voice_dir: Option<PathBuf>,
+    pub default_voice_file: Option<PathBuf>,
+    pub threads: usize,
+    pub try_gpu: bool,
+    pub server: CrispAsrTtsServer,
+    pub last_used: Instant,
+}
+
+impl WarmPreviewTtsServer {
+    pub fn matches(
+        &mut self,
+        model_id: &str,
+        backend: &str,
+        voice_dir: Option<&PathBuf>,
+        default_voice_file: Option<&PathBuf>,
+        threads: usize,
+        try_gpu: bool,
+    ) -> bool {
+        if !self.server.is_alive() {
+            return false;
+        }
+        let voice_dir_match = if backend == "qwen3-tts" {
+            self.voice_dir.as_ref() == voice_dir
+                && self.default_voice_file.as_ref() == default_voice_file
+        } else {
+            true
+        };
+        self.model_id == model_id
+            && self.backend == backend
+            && self.threads == threads
+            && self.try_gpu == try_gpu
+            && voice_dir_match
+    }
+}
 
 pub struct AppState {
     pub global_db: DbHandle,
@@ -26,6 +68,7 @@ pub struct AppState {
     pub build_cancel: tokio::sync::Mutex<Option<CancellationToken>>,
     pub active_downloads: tokio::sync::Mutex<HashMap<String, CancellationToken>>,
     pub download_states: RwLock<HashMap<String, ModelInstallState>>,
+    pub preview_tts_server: tokio::sync::Mutex<Option<WarmPreviewTtsServer>>,
 }
 
 impl AppState {
@@ -70,7 +113,38 @@ impl AppState {
             build_cancel: tokio::sync::Mutex::new(None),
             active_downloads: tokio::sync::Mutex::new(HashMap::new()),
             download_states: RwLock::new(HashMap::new()),
+            preview_tts_server: tokio::sync::Mutex::new(None),
         })
+    }
+
+    /// 미리듣기 워밍업 서버를 즉시 종료해 RAM/VRAM을 확보합니다 (본 제작·LLM·벤치마크·모델 삭제 전 호출)
+    pub async fn stop_preview_tts_server(&self) {
+        let mut guard = self.preview_tts_server.lock().await;
+        if let Some(warm) = guard.take() {
+            tracing::info!(
+                "미리듣기 워밍업 TTS 서버({}) 종료 및 메모리 반환",
+                warm.model_id
+            );
+            drop(warm);
+        }
+    }
+
+    /// 일정 시간 이상 사용하지 않은 미리듣기 워밍업 서버를 자동 정리합니다.
+    pub async fn evict_idle_preview_tts_server(&self, max_idle: Duration) {
+        let mut guard = self.preview_tts_server.lock().await;
+        let should_evict = guard
+            .as_mut()
+            .map(|w| !w.server.is_alive() || w.last_used.elapsed() >= max_idle)
+            .unwrap_or(false);
+        if should_evict {
+            if let Some(warm) = guard.take() {
+                tracing::info!(
+                    "유휴 미리듣기 워밍업 TTS 서버({}) 자동 정리 완료",
+                    warm.model_id
+                );
+                drop(warm);
+            }
+        }
     }
 
     pub fn current_data_root(&self) -> PathBuf {

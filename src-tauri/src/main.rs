@@ -42,7 +42,7 @@ fn main() {
 
             app.manage(app_state);
 
-            // 실시간 RAM / 배터리 하트비트 발행 (5초 주기)
+            // 실시간 RAM / 배터리 하트비트 발행 + 유휴 미리듣기 TTS 서버 자동 정리 (5초 주기)
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let mut sys = System::new();
@@ -59,6 +59,10 @@ fn main() {
                             on_ac: pwr.on_ac_power,
                         },
                     );
+                    if let Some(st) = handle.try_state::<AppState>() {
+                        st.evict_idle_preview_tts_server(std::time::Duration::from_secs(180))
+                            .await;
+                    }
                     tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                 }
             });
@@ -96,6 +100,11 @@ fn main() {
             commands::analyze_project_with_llm,
             commands::get_tts_model_voice_presets,
             commands::preview_tts_model_voice,
+            commands::list_voice_preview_cache,
+            commands::play_cached_voice_preview,
+            commands::clear_voice_preview_cache,
+            commands::save_preview_to_global_voices,
+            commands::release_preview_tts_server,
             commands::read_audio_data_url,
             commands::generate_character_voice_anchor,
             commands::import_character_voice_wav,
