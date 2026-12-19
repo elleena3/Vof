@@ -227,6 +227,7 @@ mod tests {
             actual_duration_ms: Some(1200),
             sync_start_ms: None,
             sync_end_ms: None,
+            take_count: 1,
         };
 
         let good_s = good_wav.to_string_lossy().to_string();
@@ -249,6 +250,113 @@ mod tests {
             )
             .is_resumable_checkpoint()
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn chunk_takes_history_preserves_initial_and_switches_active_take() {
+        let tmp = std::env::temp_dir().join(format!("vof_takes_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("project.sqlite");
+        let w1 = tmp.join("t1.wav");
+        let w2 = tmp.join("t2.wav");
+        let w3 = tmp.join("t3.wav");
+        std::fs::write(&w1, vec![1u8; 256]).unwrap();
+        std::fs::write(&w2, vec![2u8; 256]).unwrap();
+        std::fs::write(&w3, vec![3u8; 256]).unwrap();
+        let w1s = w1.to_string_lossy().to_string();
+        let w2s = w2.to_string_lossy().to_string();
+        let w3s = w3.to_string_lossy().to_string();
+
+        let pdb = db::DbHandle::open_project(&db_path).unwrap();
+        let mut conn = pdb.conn.blocking_lock();
+        db::seed_demo_fairy_tale(&mut conn).unwrap();
+        let chunks = db::get_chapter_chunks(&conn, 1, false).unwrap();
+        let cid = chunks[0].chunk_id.clone();
+
+        // #1 최초본 저장 → take_count == 1 (수정 전 버튼 미노출 조건)
+        conn.execute(
+            "UPDATE chunks SET wav_path = ?1, actual_duration_ms = 1000, status = 'Passed' WHERE chunk_id = ?2",
+            rusqlite::params![w1s, cid],
+        )
+        .unwrap();
+        let inserted = db::ensure_initial_chunk_take(
+            &conn,
+            &db::NewChunkTakeInput {
+                chunk_id: &cid,
+                wav_path: &w1s,
+                duration_ms: 1000,
+                model_id: Some("supertonic3_onnx"),
+                model_name: Some("Supertonic 3"),
+                speaker_id: "narrator",
+                preset_slot: Some("F1"),
+                voice_prompt: None,
+                tts_input_text: "최초 텍스트",
+                speed_rate: 1.0,
+                pause_after_ms: 300,
+            },
+        )
+        .unwrap();
+        assert!(inserted);
+        assert_eq!(db::get_chapter_chunks(&conn, 1, false).unwrap()[0].take_count, 1);
+
+        // #2 2차 수정 & #3 3차 수정 (다른 AI 모델)
+        let t2 = db::append_chunk_take(
+            &conn,
+            &db::NewChunkTakeInput {
+                chunk_id: &cid,
+                wav_path: &w2s,
+                duration_ms: 1150,
+                model_id: Some("cosyvoice3_rl_q4k"),
+                model_name: Some("CosyVoice 3 RL"),
+                speaker_id: "narrator",
+                preset_slot: Some("fleurs-ko"),
+                voice_prompt: None,
+                tts_input_text: "이차 수정 텍스트",
+                speed_rate: 0.95,
+                pause_after_ms: 350,
+            },
+            None,
+        )
+        .unwrap();
+        let t3 = db::append_chunk_take(
+            &conn,
+            &db::NewChunkTakeInput {
+                chunk_id: &cid,
+                wav_path: &w3s,
+                duration_ms: 1200,
+                model_id: Some("voxcpm2_q4k"),
+                model_name: Some("VoxCPM2 48kHz"),
+                speaker_id: "narrator",
+                preset_slot: None,
+                voice_prompt: None,
+                tts_input_text: "삼차 수정 텍스트",
+                speed_rate: 1.05,
+                pause_after_ms: 400,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(t2.take_index, 2);
+        assert_eq!(t2.label, "2차 수정");
+        assert_eq!(t3.take_index, 3);
+        assert_eq!(t3.label, "3차 수정");
+        assert_eq!(db::get_chapter_chunks(&conn, 1, false).unwrap()[0].take_count, 3);
+
+        // #2 선택 → chunks.wav_path가 w2s로 전환되며 3개 버전 모두 그대로 보존됨
+        db::select_chunk_take_tx(&mut conn, &cid, &t2.take_id).unwrap();
+        let takes = db::list_chunk_takes(&conn, &cid).unwrap();
+        assert_eq!(takes.len(), 3);
+        assert!(!takes[0].is_active);
+        assert!(takes[1].is_active);
+        assert!(!takes[2].is_active);
+
+        // #1 최초본 다시 선택 가능 (별도 되돌리기 버튼 불필요)
+        db::select_chunk_take_tx(&mut conn, &cid, &takes[0].take_id).unwrap();
+        let takes_after = db::list_chunk_takes(&conn, &cid).unwrap();
+        assert!(takes_after[0].is_active);
+        assert_eq!(takes_after.len(), 3);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

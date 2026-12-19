@@ -25,6 +25,7 @@ import {
   Film,
   ChevronDown,
   ChevronRight,
+  History,
 } from "lucide-react";
 import { useAppStore } from "../stores/appStore";
 import { ipc, isTauriEnv, resolvePlayableAudioUrl } from "../lib/tauri";
@@ -38,6 +39,7 @@ import type {
   BuildCheckpointStatus,
   BuildPipelineResult,
   CachedVoicePreviewEntry,
+  ChunkTakeDto,
   EmotionTag,
   ExportMode,
   GlobalVoiceDto,
@@ -47,6 +49,7 @@ import type {
   ProjectDetailsDto,
   ProjectMarkdownDto,
   ProjectSummary,
+  ResynthResult,
   SeamlessJoinOptions,
   StudioChunkDto,
   TtsExpertParams,
@@ -151,6 +154,15 @@ export function WizardPage() {
   const [editDisplayToo, setEditDisplayToo] = useState(false);
   const [editPauseMs, setEditPauseMs] = useState(300);
   const [editSpeed, setEditSpeed] = useState(1.0);
+  const [editSpeakerId, setEditSpeakerId] = useState("");
+  const [editModelId, setEditModelId] = useState("");
+  const [editModelProfile, setEditModelProfile] = useState<TtsModelProfile | null>(null);
+  const [editPresetSlot, setEditPresetSlot] = useState("");
+  const [editVoicePrompt, setEditVoicePrompt] = useState("");
+  const [editBusy, setEditBusy] = useState(false);
+  const [openTakesChunkId, setOpenTakesChunkId] = useState<string | null>(null);
+  const [takesByChunk, setTakesByChunk] = useState<Record<string, ChunkTakeDto[]>>({});
+  const [loadingTakesChunkId, setLoadingTakesChunkId] = useState<string | null>(null);
   const [llmBusy, setLlmBusy] = useState(false);
   const [mergeSource, setMergeSource] = useState("");
   const [mergeTarget, setMergeTarget] = useState("");
@@ -316,6 +328,37 @@ export function WizardPage() {
         .catch(() => {});
     }
   }, [wizardStep]);
+
+  useEffect(() => {
+    setEditingChunkId(null);
+    setOpenTakesChunkId(null);
+    setTakesByChunk({});
+  }, [activePid, activeChapterIdx]);
+
+  useEffect(() => {
+    if (!editingChunkId || !editModelId) {
+      setEditModelProfile(null);
+      return;
+    }
+    let cancelled = false;
+    ipc<TtsModelProfile>("get_tts_model_profile", { modelId: editModelId })
+      .then((prof) => {
+        if (cancelled) return;
+        setEditModelProfile(prof);
+        setEditPresetSlot((prev) => {
+          if (prof.presets.length === 0) return "";
+          if (prev && prof.presets.some((p) => p.id === prev)) return prev;
+          // WAV 복제 모델(CosyVoice 3 등)은 기본으로 캐릭터 앵커 복제("")를 유지, 프리셋 전용 모델은 첫 성우 자동 선택
+          return prof.supports_wav_cloning ? "" : prof.presets[0].id;
+        });
+      })
+      .catch(() => {
+        if (!cancelled) setEditModelProfile(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [editingChunkId, editModelId]);
 
   if (!activeProject) {
     return (
@@ -754,31 +797,119 @@ export function WizardPage() {
     }
   };
 
-  const handleResynth = async (c: StudioChunkDto) => {
+  const openChunkEditor = (c: StudioChunkDto) => {
+    const ch = activeProject.characters.find((x) => x.canonical_id === c.speaker_id);
+    setEditingChunkId(c.chunk_id);
+    setEditTtsText(c.tts_input_text);
+    setEditPauseMs(c.pause_after_ms);
+    setEditSpeed(c.speed_rate);
+    setEditDisplayToo(false);
+    setEditSpeakerId(c.speaker_id);
+    setEditModelId(selectedTtsModel?.model_id ?? installedTtsModels[0]?.model_id ?? "");
+    setEditPresetSlot(ch?.preset_fallback ?? "");
+    setEditVoicePrompt(ch?.voice_prompt ?? "");
+  };
+
+  const handleEditSpeakerChange = (nextSpeakerId: string) => {
+    setEditSpeakerId(nextSpeakerId);
+    const ch = activeProject.characters.find((x) => x.canonical_id === nextSpeakerId);
+    if (!ch) return;
+    setEditVoicePrompt(ch.voice_prompt ?? "");
+    if (editModelProfile && editModelProfile.presets.length > 0) {
+      if (ch.preset_fallback && editModelProfile.presets.some((p) => p.id === ch.preset_fallback)) {
+        setEditPresetSlot(ch.preset_fallback);
+      } else if (editModelProfile.supports_wav_cloning) {
+        setEditPresetSlot("");
+      }
+    }
+  };
+
+  const loadChunkTakes = async (chunkId: string) => {
+    setLoadingTakesChunkId(chunkId);
     try {
-      await ipc("update_chunk_pause_or_speed", {
+      const list = await ipc<ChunkTakeDto[]>("list_chunk_takes_cmd", {
+        projectId,
+        chunkId,
+      });
+      setTakesByChunk((prev) => ({ ...prev, [chunkId]: list }));
+    } catch (e) {
+      showToast("error", String(e));
+    } finally {
+      setLoadingTakesChunkId((prev) => (prev === chunkId ? null : prev));
+    }
+  };
+
+  const toggleChunkTakes = (chunkId: string) => {
+    if (openTakesChunkId === chunkId) {
+      setOpenTakesChunkId(null);
+      return;
+    }
+    setOpenTakesChunkId(chunkId);
+    void loadChunkTakes(chunkId);
+  };
+
+  const handleSelectChunkTake = async (c: StudioChunkDto, take: ChunkTakeDto) => {
+    try {
+      await ipc<ChunkTakeDto>("select_chunk_take_cmd", {
         projectId,
         chunkId: c.chunk_id,
-        pauseMs: editPauseMs,
-        speed: editSpeed,
+        takeId: take.take_id,
       });
-      await ipc("resynth_single_chunk", {
+      await Promise.all([reloadChunks(), loadChunkTakes(c.chunk_id)]);
+      const url = await resolvePlayableAudioUrl(take.wav_path);
+      setNowPlaying({
+        url,
+        label: `${c.speaker_name} · #${c.seq_idx} (#${take.take_index} ${take.label} 선택됨)`,
+        chunkId: c.chunk_id,
+      });
+      showToast("pass", `#${take.take_index} ${take.label} 버전을 선택해 적용했습니다.`);
+    } catch (e) {
+      showToast("error", String(e));
+    }
+  };
+
+  const handleResynth = async (c: StudioChunkDto) => {
+    if (editBusy) return;
+    setEditBusy(true);
+    try {
+      const res = await ipc<ResynthResult>("resynth_single_chunk", {
         input: {
           project_id: projectId,
           chunk_id: c.chunk_id,
           display_text: editDisplayToo ? editTtsText : c.display_text,
           tts_input_text: editTtsText,
           update_display_text: editDisplayToo,
-          speaker_id: c.speaker_id,
+          speaker_id: editSpeakerId || c.speaker_id,
           emotion: c.emotion as EmotionTag,
           speed_rate: editSpeed,
+          pause_after_ms: editPauseMs,
+          model_id: editModelId || null,
+          preset_slot: editPresetSlot || null,
+          voice_prompt: editVoicePrompt.trim() || null,
         },
       });
       setEditingChunkId(null);
       await reloadChunks();
-      showToast("pass", "해당 문장을 새로 녹음했습니다. 수정 전(A)/수정 후(B)를 비교해 보세요!");
+      await loadChunkTakes(c.chunk_id);
+      if (res.take_count >= 2) {
+        setOpenTakesChunkId(c.chunk_id);
+      }
+      const audioUrl = await resolvePlayableAudioUrl(res.wav_path, res.audio_data_url);
+      setNowPlaying({
+        url: audioUrl,
+        label: `#${c.seq_idx} · ${res.take_index <= 1 ? "최초본" : `${res.take_index}차 수정`} (${res.model_name})`,
+        chunkId: c.chunk_id,
+      });
+      showToast(
+        "pass",
+        res.take_index <= 1
+          ? `최초 음성을 저장했습니다 (${res.model_name}).`
+          : `${res.take_index}차 수정본 생성 완료 (${res.model_name}). 아래 버전 목록에서 최초본과 비교해 원하는 버전을 선택하세요!`
+      );
     } catch (e) {
       showToast("error", String(e));
+    } finally {
+      setEditBusy(false);
     }
   };
 
@@ -1883,14 +2014,19 @@ export function WizardPage() {
             {/* 좌측 스튜디오 편집기 (58%) */}
             <div className="col-span-7 min-h-0 overflow-hidden bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] rounded-2xl p-4 flex flex-col">
               <div className="shrink-0 flex items-center justify-between pb-3">
-                <h3 className="font-bold text-sm">스튜디오 문장 검수 · A/B 재합성</h3>
+                <div>
+                  <h3 className="font-bold text-sm">스튜디오 문장 검수 · 편집 및 버전 선택</h3>
+                  <p className="text-[11px] text-[var(--color-text-muted)]">
+                    최초본은 자동 보존되며, 2차·3차 편집본이 생기면 [수정 전] 목록에서 비교 후 원하는 버전을 선택할 수 있습니다.
+                  </p>
+                </div>
                 <button
                   onClick={() => {
                     const next = !onlyFlagged;
                     setOnlyFlagged(next);
                     reloadChunks(activeChapterIdx, next);
                   }}
-                  className="px-2.5 py-1 rounded-full text-xs bg-[var(--color-bg-elevated)]"
+                  className="shrink-0 px-2.5 py-1 rounded-full text-xs bg-[var(--color-bg-elevated)]"
                 >
                   {onlyFlagged ? "전체 보기" : "▲ 확인 필요만"}
                 </button>
@@ -1898,6 +2034,26 @@ export function WizardPage() {
               <div className="flex-1 min-h-0 overflow-y-scroll space-y-2.5 pr-2" style={{ scrollbarGutter: "stable" }}>
                 {chunks.map((c) => {
                   const isEditing = editingChunkId === c.chunk_id;
+                  const takeCount = c.take_count ?? 0;
+                  const takesOpen = openTakesChunkId === c.chunk_id;
+                  const chunkTakes = takesByChunk[c.chunk_id] ?? [];
+                  const selectedEditModel = installedTtsModels.find(
+                    (m) => m.model_id === editModelId
+                  );
+                  const editIsOmniVoice = Boolean(editModelProfile?.omnivoice_vocab);
+                  const editHasPresets = Boolean(
+                    editModelProfile && editModelProfile.presets.length > 0
+                  );
+                  const editSupportsFreeform =
+                    !editIsOmniVoice &&
+                    (Boolean(editModelProfile?.supports_freeform_instruct) ||
+                      selectedEditModel?.backend === "crispasr_qwen3_tts");
+                  const editIsPureClone =
+                    !editIsOmniVoice &&
+                    !editHasPresets &&
+                    !editSupportsFreeform &&
+                    Boolean(editModelProfile?.supports_wav_cloning);
+
                   return (
                     <div
                       key={c.chunk_id}
@@ -1940,28 +2096,48 @@ export function WizardPage() {
                         </div>
                       )}
                       {isEditing ? (
-                        <div className="space-y-2 pt-2 border-t border-[var(--color-border-subtle)]">
-                          <textarea
-                            rows={2}
-                            value={editTtsText}
-                            onChange={(e) => setEditTtsText(e.target.value)}
-                            className="w-full p-2 rounded-lg bg-[var(--color-bg-surface)] text-xs border border-[var(--color-border-strong)]"
-                          />
-                          <div className="flex flex-wrap items-center gap-4 text-xs">
-                            <label className="flex items-center gap-1.5">
-                              문장 뒤 쉬기(ms):
+                        <div className="space-y-2.5 pt-2.5 border-t border-[var(--color-border-subtle)]">
+                          <div className="space-y-1">
+                            <div className="text-[11px] font-semibold text-[var(--color-text-secondary)]">
+                              읽기 텍스트 · 발음 수정
+                            </div>
+                            <textarea
+                              rows={2}
+                              value={editTtsText}
+                              onChange={(e) => setEditTtsText(e.target.value)}
+                              className="w-full p-2 rounded-lg bg-[var(--color-bg-surface)] text-xs border border-[var(--color-border-strong)]"
+                            />
+                            <label className="flex items-center gap-1.5 text-[11px] text-[var(--color-text-secondary)]">
                               <input
-                                type="number"
-                                min={0}
-                                max={3000}
-                                step={100}
-                                value={editPauseMs}
-                                onChange={(e) => setEditPauseMs(Number(e.target.value))}
-                                className="w-20 px-2 py-0.5 rounded bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] font-mono"
+                                type="checkbox"
+                                checked={editDisplayToo}
+                                onChange={(e) => setEditDisplayToo(e.target.checked)}
                               />
+                              원문 자막도 같이 수정하기
                             </label>
-                            <label className="flex items-center gap-1.5">
-                              말하기 속도:
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+                            <label className="space-y-1">
+                              <span className="block text-[11px] text-[var(--color-text-secondary)]">
+                                화자 (캐릭터)
+                              </span>
+                              <select
+                                value={editSpeakerId}
+                                onChange={(e) => handleEditSpeakerChange(e.target.value)}
+                                className="w-full px-2 py-1 rounded-lg bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] text-xs"
+                              >
+                                {activeProject.characters.map((ch) => (
+                                  <option key={ch.canonical_id} value={ch.canonical_id} className="bg-[#1A1C21]">
+                                    {ch.display_name} ({ch.gender})
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                            <label className="space-y-1">
+                              <span className="block text-[11px] text-[var(--color-text-secondary)]">
+                                말하기 속도 (배속)
+                              </span>
                               <input
                                 type="number"
                                 min={0.75}
@@ -1969,104 +2145,292 @@ export function WizardPage() {
                                 step={0.05}
                                 value={editSpeed}
                                 onChange={(e) => setEditSpeed(Number(e.target.value))}
-                                className="w-16 px-2 py-0.5 rounded bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] font-mono"
+                                className="w-full px-2 py-1 rounded-lg bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] font-mono text-xs"
+                              />
+                            </label>
+                            <label className="space-y-1">
+                              <span className="block text-[11px] text-[var(--color-text-secondary)]">
+                                문장 뒤 쉬기 (ms)
+                              </span>
+                              <input
+                                type="number"
+                                min={0}
+                                max={3000}
+                                step={100}
+                                value={editPauseMs}
+                                onChange={(e) => setEditPauseMs(Number(e.target.value))}
+                                className="w-full px-2 py-1 rounded-lg bg-[var(--color-bg-surface)] border border-[var(--color-border-subtle)] font-mono text-xs"
                               />
                             </label>
                           </div>
-                          <label className="flex items-center gap-1.5 text-xs text-[var(--color-text-secondary)]">
-                            <input
-                              type="checkbox"
-                              checked={editDisplayToo}
-                              onChange={(e) => setEditDisplayToo(e.target.checked)}
-                            />
-                            원문 자막도 같이 수정하기
-                          </label>
-                          <div className="flex gap-2">
-                            <button
-                              onClick={() => handleResynth(c)}
-                              className="px-3 py-1 rounded-lg bg-[var(--color-accent-500)] text-[#121316] text-xs font-bold flex items-center gap-1"
-                            >
-                              <RefreshCw className="w-3 h-3" /> 이 문장만 다시 만들기
-                            </button>
-                            <button
-                              onClick={() => setEditingChunkId(null)}
-                              className="px-3 py-1 rounded-lg bg-[var(--color-bg-surface)] text-xs"
-                            >
-                              취소
-                            </button>
+
+                          <div className="p-2.5 rounded-lg bg-[var(--color-bg-surface)]/80 border border-[var(--color-border-subtle)] space-y-2">
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                              <label className="space-y-1">
+                                <span className="block text-[11px] font-semibold text-[var(--color-text-secondary)]">
+                                  AI 목소리 모델 변경
+                                </span>
+                                <select
+                                  value={editModelId}
+                                  onChange={(e) => setEditModelId(e.target.value)}
+                                  className="w-full px-2 py-1.5 rounded-lg bg-[var(--color-bg-elevated)] border border-[var(--color-border-strong)] text-xs"
+                                >
+                                  {installedTtsModels.length === 0 ? (
+                                    <option value="" className="bg-[#1A1C21]">
+                                      설치된 목소리 AI 모델 없음
+                                    </option>
+                                  ) : (
+                                    installedTtsModels.map((m) => (
+                                      <option key={m.model_id} value={m.model_id} className="bg-[#1A1C21]">
+                                        {m.display_name}
+                                        {m.install_state.kind === "Installed" && m.install_state.is_default
+                                          ? " ★ 기본"
+                                          : ""}
+                                      </option>
+                                    ))
+                                  )}
+                                </select>
+                              </label>
+
+                              {editHasPresets && editModelProfile && (
+                                <label className="space-y-1">
+                                  <span className="block text-[11px] font-semibold text-[var(--color-text-secondary)]">
+                                    목소리 / 성우 선택
+                                  </span>
+                                  <select
+                                    value={editPresetSlot}
+                                    onChange={(e) => setEditPresetSlot(e.target.value)}
+                                    className="w-full px-2 py-1.5 rounded-lg bg-[var(--color-bg-elevated)] border border-[var(--color-border-strong)] text-xs"
+                                  >
+                                    {editModelProfile.supports_wav_cloning && (
+                                      <option value="" className="bg-[#1A1C21]">
+                                        캐릭터 고정 목소리(앵커 복제) 유지
+                                      </option>
+                                    )}
+                                    {editModelProfile.presets.map((p) => (
+                                      <option key={p.id} value={p.id} className="bg-[#1A1C21]">
+                                        {p.label} ({p.gender})
+                                      </option>
+                                    ))}
+                                  </select>
+                                </label>
+                              )}
+                            </div>
+
+                            {editIsOmniVoice && editModelProfile?.omnivoice_vocab && (
+                              <OmniVoiceAttrPicker
+                                compact
+                                vocab={editModelProfile.omnivoice_vocab}
+                                value={editVoicePrompt}
+                                onChange={setEditVoicePrompt}
+                              />
+                            )}
+
+                            {editSupportsFreeform && (
+                              <div className="space-y-1.5">
+                                <div className="flex flex-wrap gap-1">
+                                  {VOICE_STYLE_PRESETS.map((chip) => (
+                                    <button
+                                      key={chip.label}
+                                      type="button"
+                                      onClick={() => setEditVoicePrompt(chip.prompt)}
+                                      className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
+                                        editVoicePrompt === chip.prompt
+                                          ? "bg-[var(--color-accent-500)] text-[#121316] border-[var(--color-accent-500)]"
+                                          : "bg-[var(--color-bg-elevated)] border-[var(--color-border-subtle)] text-[var(--color-text-secondary)]"
+                                      }`}
+                                    >
+                                      {chip.label}
+                                    </button>
+                                  ))}
+                                </div>
+                                <input
+                                  value={editVoicePrompt}
+                                  onChange={(e) => setEditVoicePrompt(e.target.value)}
+                                  placeholder="목소리 분위기·톤 지시 (예: 차분하고 따뜻한 30대 여성 해설자)"
+                                  className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)] text-xs outline-none"
+                                />
+                              </div>
+                            )}
+
+                            {editIsPureClone && (
+                              <div className="text-[11px] text-[var(--color-text-muted)]">
+                                선택한 AI 모델은 위에서 고른 화자(캐릭터)의 3단계 기준 목소리를 복제해 새 버전을 생성합니다.
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                            <div className="flex gap-2">
+                              <button
+                                disabled={editBusy || installedTtsModels.length === 0}
+                                onClick={() => handleResynth(c)}
+                                className="px-3 py-1.5 rounded-lg bg-[var(--color-accent-500)] text-[#121316] text-xs font-bold flex items-center gap-1.5 disabled:opacity-50"
+                              >
+                                <RefreshCw className={`w-3 h-3 ${editBusy ? "animate-spin" : ""}`} />
+                                {editBusy ? "새 버전 생성 중..." : "새 버전 생성 (AI 합성)"}
+                              </button>
+                              <button
+                                disabled={editBusy}
+                                onClick={() => setEditingChunkId(null)}
+                                className="px-3 py-1.5 rounded-lg bg-[var(--color-bg-surface)] text-xs disabled:opacity-50"
+                              >
+                                취소
+                              </button>
+                            </div>
+                            <span className="text-[10px] text-[var(--color-text-muted)]">
+                              최초본·이전 수정본은 모두 보존되며 새 버전으로 추가됩니다.
+                            </span>
                           </div>
                         </div>
                       ) : (
-                        <div className="flex flex-wrap items-center gap-2 pt-1">
-                          {c.wav_path && (
-                            <button
-                              onClick={async () => {
-                                const url = await resolvePlayableAudioUrl(c.wav_path);
-                                setNowPlaying({
-                                  url,
-                                  label: `${c.speaker_name} · #${c.seq_idx} (현재)`,
-                                  chunkId: c.chunk_id,
-                                });
-                              }}
-                              className="px-2.5 py-1 rounded-lg bg-[var(--color-bg-surface)] text-xs font-semibold flex items-center gap-1"
-                            >
-                              <Play className="w-3 h-3 text-[var(--color-accent-500)]" /> 듣기
-                            </button>
-                          )}
-                          {c.prev_wav_path && (
-                            <>
+                        <>
+                          <div className="flex flex-wrap items-center gap-2 pt-1">
+                            {c.wav_path && (
                               <button
                                 onClick={async () => {
-                                  const url = await resolvePlayableAudioUrl(c.prev_wav_path);
+                                  const url = await resolvePlayableAudioUrl(c.wav_path);
                                   setNowPlaying({
                                     url,
-                                    label: `${c.speaker_name} · #${c.seq_idx} (수정 전 A)`,
+                                    label: `${c.speaker_name} · #${c.seq_idx} (현재 적용)`,
                                     chunkId: c.chunk_id,
                                   });
                                 }}
-                                className="px-2.5 py-1 rounded-lg bg-[var(--color-bg-surface)] text-xs"
+                                className="px-2.5 py-1 rounded-lg bg-[var(--color-bg-surface)] text-xs font-semibold flex items-center gap-1"
                               >
-                                ▶ 수정 전(A)
+                                <Play className="w-3 h-3 text-[var(--color-accent-500)]" /> 듣기
                               </button>
+                            )}
+                            {takeCount >= 2 && (
+                              <button
+                                onClick={() => toggleChunkTakes(c.chunk_id)}
+                                className={`px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1 border transition ${
+                                  takesOpen
+                                    ? "bg-[var(--color-accent-soft)] border-[var(--color-accent-500)] text-[var(--color-accent-500)]"
+                                    : "bg-[var(--color-bg-surface)] border-[var(--color-border-subtle)] text-[var(--color-text-primary)] hover:border-[var(--color-border-strong)]"
+                                }`}
+                              >
+                                <History className="w-3 h-3" /> 수정 전 ({takeCount}개 버전)
+                              </button>
+                            )}
+                            <button
+                              onClick={() => openChunkEditor(c)}
+                              className="px-2.5 py-1 rounded-lg bg-[var(--color-bg-surface)] hover:bg-[var(--color-border-subtle)] text-xs font-medium"
+                            >
+                              ✏ 편집 (발음·속도·목소리)
+                            </button>
+                            {c.status !== "Passed" && (
                               <button
                                 onClick={async () => {
-                                  await ipc("revert_chunk_to_prev_wav", {
-                                    projectId,
-                                    chunkId: c.chunk_id,
-                                  });
+                                  await ipc("approve_chunk", { projectId, chunkId: c.chunk_id });
                                   await reloadChunks();
-                                  showToast("info", "수정 전 음성으로 되돌렸습니다.");
                                 }}
-                                className="px-2 py-1 rounded-lg bg-[var(--color-bg-surface)] text-xs flex items-center gap-1"
+                                className="px-2.5 py-1 rounded-lg bg-[var(--color-status-pass)]/15 text-[var(--color-status-pass)] text-xs font-semibold flex items-center gap-1"
                               >
-                                <RotateCcw className="w-3 h-3" /> 되돌리기
+                                <Check className="w-3 h-3" /> 괜찮음
                               </button>
-                            </>
+                            )}
+                          </div>
+
+                          {takesOpen && (
+                            <div className="mt-2 p-2.5 rounded-xl bg-[var(--color-bg-surface)] border border-[var(--color-border-strong)] space-y-1.5">
+                              <div className="flex items-center justify-between text-[11px]">
+                                <span className="font-bold text-[var(--color-text-secondary)] flex items-center gap-1">
+                                  <History className="w-3 h-3 text-[var(--color-accent-500)]" />
+                                  저장된 음성 버전 목록 · 각 버전을 들어보고 마음에 드는 버전을 선택하세요
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => setOpenTakesChunkId(null)}
+                                  className="text-[10px] text-[var(--color-text-muted)] hover:text-[var(--color-text-primary)]"
+                                >
+                                  닫기
+                                </button>
+                              </div>
+
+                              {loadingTakesChunkId === c.chunk_id && chunkTakes.length === 0 ? (
+                                <div className="text-[11px] text-[var(--color-text-muted)] py-1">
+                                  버전 목록을 불러오는 중...
+                                </div>
+                              ) : chunkTakes.length === 0 ? (
+                                <div className="text-[11px] text-[var(--color-text-muted)] py-1">
+                                  저장된 버전이 없습니다.
+                                </div>
+                              ) : (
+                                <div className="space-y-1.5">
+                                  {chunkTakes.map((take) => (
+                                    <div
+                                      key={take.take_id}
+                                      className={`p-2 rounded-lg border flex flex-wrap items-center justify-between gap-2 text-xs ${
+                                        take.is_active
+                                          ? "bg-[var(--color-status-pass)]/10 border-[var(--color-status-pass)]/40"
+                                          : "bg-[var(--color-bg-elevated)] border-[var(--color-border-subtle)]"
+                                      }`}
+                                    >
+                                      <div className="min-w-0 flex-1 space-y-0.5">
+                                        <div className="flex flex-wrap items-center gap-1.5">
+                                          <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-[var(--color-bg-surface)] text-[var(--color-text-muted)]">
+                                            #{take.take_index}
+                                          </span>
+                                          <span className="font-bold">{take.label}</span>
+                                          {take.is_active && (
+                                            <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-[var(--color-status-pass)]/20 text-[var(--color-status-pass)]">
+                                              ✓ 적용 중
+                                            </span>
+                                          )}
+                                          {take.model_name && (
+                                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--color-bg-surface)] text-[var(--color-text-secondary)]">
+                                              {take.model_name}
+                                            </span>
+                                          )}
+                                          {take.preset_slot && (
+                                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--color-bg-surface)] text-[var(--color-text-secondary)]">
+                                              성우: {take.preset_slot}
+                                            </span>
+                                          )}
+                                          <span className="font-mono text-[10px] text-[var(--color-text-muted)]">
+                                            {take.speed_rate.toFixed(2)}x · {(take.duration_ms / 1000).toFixed(1)}초
+                                          </span>
+                                        </div>
+                                        {take.tts_input_text && take.tts_input_text !== c.display_text && (
+                                          <div className="text-[11px] text-[var(--color-text-muted)] truncate">
+                                            읽기: {take.tts_input_text}
+                                          </div>
+                                        )}
+                                      </div>
+
+                                      <div className="shrink-0 flex items-center gap-1.5">
+                                        <button
+                                          type="button"
+                                          onClick={async () => {
+                                            const url = await resolvePlayableAudioUrl(take.wav_path);
+                                            setNowPlaying({
+                                              url,
+                                              label: `${c.speaker_name} · #${c.seq_idx} (#${take.take_index} ${take.label})`,
+                                              chunkId: c.chunk_id,
+                                            });
+                                          }}
+                                          className="px-2 py-1 rounded-md bg-[var(--color-bg-surface)] hover:bg-[var(--color-border-subtle)] text-[11px] font-semibold flex items-center gap-1"
+                                        >
+                                          <Play className="w-3 h-3 text-[var(--color-accent-500)]" /> 듣기
+                                        </button>
+                                        {!take.is_active && (
+                                          <button
+                                            type="button"
+                                            onClick={() => handleSelectChunkTake(c, take)}
+                                            className="px-2.5 py-1 rounded-md bg-[var(--color-accent-500)] hover:bg-[var(--color-accent-600)] text-[#121316] text-[11px] font-bold flex items-center gap-1"
+                                          >
+                                            <Check className="w-3 h-3" /> 이 버전 선택
+                                          </button>
+                                        )}
+                                      </div>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
                           )}
-                          <button
-                            onClick={() => {
-                              setEditingChunkId(c.chunk_id);
-                              setEditTtsText(c.tts_input_text);
-                              setEditPauseMs(c.pause_after_ms);
-                              setEditSpeed(c.speed_rate);
-                              setEditDisplayToo(false);
-                            }}
-                            className="px-2.5 py-1 rounded-lg bg-[var(--color-bg-surface)] text-xs"
-                          >
-                            ✏ 발음·속도 수정/재합성
-                          </button>
-                          {c.status !== "Passed" && (
-                            <button
-                              onClick={async () => {
-                                await ipc("approve_chunk", { projectId, chunkId: c.chunk_id });
-                                await reloadChunks();
-                              }}
-                              className="px-2.5 py-1 rounded-lg bg-[var(--color-status-pass)]/15 text-[var(--color-status-pass)] text-xs font-semibold flex items-center gap-1"
-                            >
-                              <Check className="w-3 h-3" /> 괜찮음
-                            </button>
-                          )}
-                        </div>
+                        </>
                       )}
                     </div>
                   );
@@ -2295,7 +2659,7 @@ export function WizardPage() {
                     checked={cleanupOrphans}
                     onChange={(e) => setCleanupOrphans(e.target.checked)}
                   />
-                  저장 완료 후 사용하지 않는 임시 WAV 자동 정리 (스냅샷 보호)
+                  저장 완료 후 사용하지 않는 임시 WAV 자동 정리 (최초본 · 버전 이력 · 스냅샷 자동 보호)
                 </label>
 
                 <div className="space-y-2">

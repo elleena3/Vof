@@ -10,20 +10,21 @@ use ab_bench::{
     wait_for_ram_recovery, BenchModelResult, BenchReport,
 };
 use ab_core::db::{
-    check_db_integrity, content_hash_str, get_chapter_chunks, get_project_meta, get_setting,
-    list_chapters, list_characters, list_global_voices, list_projects_index, merge_characters_tx,
-    seed_demo_fairy_tale, set_project_meta, set_setting, undo_last_character_merge_tx,
-    upsert_project_index, DbHandle,
+    append_chunk_take, check_db_integrity, content_hash_str, ensure_initial_chunk_take,
+    get_chapter_chunks, get_project_meta, get_setting, list_all_project_takes, list_chapters,
+    list_characters, list_chunk_takes, list_global_voices, list_projects_index,
+    merge_characters_tx, seed_demo_fairy_tale, select_chunk_take_tx, set_project_meta, set_setting,
+    undo_last_character_merge_tx, upsert_project_index, DbHandle, NewChunkTakeInput,
 };
 use ab_core::system_guards::{
     defender_exclusion_powershell_cmd, is_onedrive_managed_path, query_power_status,
     should_pause_for_battery, trash_path_safe, SleepInhibitGuard,
 };
 use ab_core::types::{
-    AppEvent, AppUpdateInfo, BookMode, ChapterDto, CharacterDto, ChunkStatus, ComputeDevicePolicy,
-    CpuNoiseMode, DoctorCheck, DoctorReport, EmotionTag, ExportMode, GlobalVoiceDto,
-    MathVerbosity, ModelCatalogItem, ModelInstallState, ModelRole, ModelSpec, PipelineMode,
-    ProjectSummary, StudioChunkDto, SystemProfile,
+    AppEvent, AppUpdateInfo, BookMode, ChapterDto, CharacterDto, ChunkStatus, ChunkTakeDto,
+    ComputeDevicePolicy, CpuNoiseMode, DoctorCheck, DoctorReport, EmotionTag, ExportMode,
+    GlobalVoiceDto, MathVerbosity, ModelCatalogItem, ModelInstallState, ModelRole, ModelSpec,
+    PipelineMode, ProjectSummary, StudioChunkDto, SystemProfile,
 };
 use ab_downloader::{
     build_http_client, catalog_engine_packs, delete_model_files, download_and_extract_engine_pack,
@@ -386,6 +387,14 @@ pub struct ResynthInput {
     pub speaker_id: String,
     pub emotion: EmotionTag,
     pub speed_rate: f64,
+    #[serde(default)]
+    pub pause_after_ms: Option<i32>,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub preset_slot: Option<String>,
+    #[serde(default)]
+    pub voice_prompt: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -393,6 +402,20 @@ pub struct ResynthResult {
     pub wav_path: String,
     pub prev_wav_path: Option<String>,
     pub actual_duration_ms: i64,
+    pub take_id: String,
+    pub take_index: i32,
+    pub take_count: i32,
+    pub model_name: String,
+    pub audio_data_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProjectStorageInfo {
+    pub project_id: String,
+    pub title: String,
+    pub takes_count: usize,
+    pub saved_audio_bytes: u64,
+    pub last_output_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -4085,16 +4108,17 @@ pub async fn start_build_pipeline(
             }
         }
 
+        let wav_str = wav_path.to_string_lossy().to_string();
         {
             let conn = pdb.conn.lock().await;
             conn.execute(
                 "UPDATE chunks
-                 SET prev_wav_path = wav_path, wav_path = ?1, actual_duration_ms = ?2,
+                 SET wav_path = ?1, actual_duration_ms = ?2,
                      status = ?3, retry_count = ?4, last_cer = ?5, last_speaker_sim = ?6,
                      last_reason = ?7, word_timestamps_json = COALESCE(?8, word_timestamps_json)
                  WHERE chunk_id = ?9",
                 params![
-                    wav_path.to_string_lossy().to_string(),
+                    wav_str,
                     dur_ms,
                     best_status.as_str(),
                     retries_used,
@@ -4109,6 +4133,25 @@ pub async fn start_build_pipeline(
                 state.set_busy(false);
                 e.to_string()
             })?;
+
+            // 최초본(#1) 자동 보존 (이미 최초본이 있는 상태에서 [처음부터 다시 제작] 시에도 최초본은 유지하고 새 버전으로 기록)
+            let take_input = NewChunkTakeInput {
+                chunk_id: &chunk.chunk_id,
+                wav_path: &wav_str,
+                duration_ms: dur_ms,
+                model_id: Some(&tts_spec.model_id),
+                model_name: Some(&tts_spec.display_name),
+                speaker_id: &chunk.speaker_id,
+                preset_slot: preset_slot.as_deref(),
+                voice_prompt: voice_prompt.as_deref(),
+                tts_input_text: &chunk.tts_input_text,
+                speed_rate: chunk.speed_rate,
+                pause_after_ms: chunk.pause_after_ms,
+            };
+            let inserted_initial = ensure_initial_chunk_take(&conn, &take_input).unwrap_or(false);
+            if !inserted_initial && do_force_restart {
+                let _ = append_chunk_take(&conn, &take_input, Some("전체 재제작"));
+            }
         }
 
         completed += 1;
@@ -4404,35 +4447,59 @@ pub async fn approve_chunk(
 
 #[tauri::command]
 pub async fn resynth_single_chunk(
+    app: AppHandle,
     state: State<'_, AppState>,
     input: ResynthInput,
 ) -> Result<ResynthResult, String> {
-    state.stop_preview_tts_server().await;
     let workspace_dir = state
         .current_data_root()
         .join("workspaces")
         .join(&input.project_id);
     let voices_dir = workspace_dir.join("voices");
+    std::fs::create_dir_all(&voices_dir).map_err(|e| e.to_string())?;
     let pdb = DbHandle::open_project(&workspace_dir.join("project.sqlite")).map_err(err_str)?;
 
-    let (chapter_idx, seq_idx, prev_wav, chunk_lang, char_opt): (
+    let (
+        chapter_idx,
+        seq_idx,
+        prev_wav,
+        prev_dur_ms,
+        prev_speaker_id,
+        prev_tts_text,
+        prev_speed,
+        prev_pause_ms,
+        chunk_lang,
+        char_opt,
+    ): (
         i32,
         i32,
         Option<String>,
+        i64,
+        String,
+        String,
+        f64,
+        i32,
         String,
         Option<CharacterDto>,
     ) = {
         let conn = pdb.conn.lock().await;
         let row = conn
             .query_row(
-                "SELECT chapter_idx, seq_idx, wav_path, lang FROM chunks WHERE chunk_id = ?1",
+                "SELECT chapter_idx, seq_idx, wav_path, COALESCE(actual_duration_ms, 0),
+                        speaker_id, tts_input_text, speed_rate, pause_after_ms, lang
+                 FROM chunks WHERE chunk_id = ?1",
                 params![input.chunk_id],
                 |r| {
                     Ok((
                         r.get::<_, i32>(0)?,
                         r.get::<_, i32>(1)?,
                         r.get::<_, Option<String>>(2)?,
-                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, f64>(6)?,
+                        r.get::<_, i32>(7)?,
+                        r.get::<_, String>(8)?,
                     ))
                 },
             )
@@ -4440,23 +4507,40 @@ pub async fn resynth_single_chunk(
         let ch = list_characters(&conn)
             .ok()
             .and_then(|list| list.into_iter().find(|c| c.canonical_id == input.speaker_id));
-        let eff_lang = if row.3.trim().is_empty() {
+        let eff_lang = if row.8.trim().is_empty() {
             project_effective_lang(&conn)
         } else {
-            row.3
+            row.8
         };
-        (row.0, row.1, row.2, eff_lang, ch)
+        (
+            row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, eff_lang, ch,
+        )
     };
 
-    let spec = state
-        .resolve_installed_model_for_role(ModelRole::TtsMain)
-        .await
-        .ok_or_else(no_tts_model_error_msg)?;
-    let (crisp_gpu, crisp_cpu) = state.resolve_crispasr_binaries();
-    let cpu_bin = crisp_cpu.ok_or_else(|| {
-        "CrispASR 음성 엔진(crispasr.exe)을 찾을 수 없습니다. [모델 허브 → 사양 맞춤 자동 설치 점검]을 눌러 주세요."
-            .to_string()
-    })?;
+    // 사용자가 편집 창에서 특정 AI 모델을 지정했으면 그 모델을 사용, 미지정 시 기본 목소리 AI 모델 사용
+    let spec = if let Some(mid) = input
+        .model_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let s = state
+            .find_model_spec(mid)
+            .ok_or_else(|| format!("선택한 AI 모델 '{}'를 찾을 수 없습니다.", mid))?;
+        if !state.is_model_files_installed(&s) {
+            return Err(format!(
+                "'{}' 모델이 설치되어 있지 않습니다. [모델 허브]에서 먼저 다운로드해 주세요.",
+                s.display_name
+            ));
+        }
+        s
+    } else {
+        state
+            .resolve_installed_model_for_role(ModelRole::TtsMain)
+            .await
+            .ok_or_else(no_tts_model_error_msg)?
+    };
+
     let model_path = state
         .resolve_primary_model_file(&spec)
         .ok_or_else(|| format!("'{}' 모델 파일을 찾을 수 없습니다.", spec.display_name))?;
@@ -4476,11 +4560,64 @@ pub async fn resynth_single_chunk(
         default_voice_file = ensure_qwen3_06b_default_voice_pack(&model_path).await;
     }
 
-    let mut staged_anchor_wav: Option<PathBuf> = char_opt
-        .as_ref()
-        .filter(|c| !c.anchor_wav_path.is_empty())
-        .map(|c| PathBuf::from(&c.anchor_wav_path))
-        .filter(|p| p.exists());
+    let explicit_preset = input
+        .preset_slot
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    let explicit_prompt = input
+        .voice_prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+
+    let eff_preset = explicit_preset.clone().or_else(|| {
+        char_opt.as_ref().and_then(|c| {
+            let presets = presets_for_tts_backend(&backend);
+            c.preset_fallback
+                .clone()
+                .filter(|p| {
+                    presets.is_empty() || presets.iter().any(|opt| opt.id.eq_ignore_ascii_case(p))
+                })
+                .or_else(|| {
+                    default_preset_for_backend(&backend, &chunk_lang, &c.gender, &c.age_band, 0)
+                })
+        })
+    });
+
+    let eff_prompt = if let Some(ref ep) = explicit_prompt {
+        if backend.contains("omnivoice") {
+            ab_tts::sanitize_omnivoice_instruct(ep)
+                .or_else(|| char_opt.as_ref().map(default_omnivoice_prompt_for_character))
+        } else {
+            Some(ep.clone())
+        }
+    } else {
+        char_opt.as_ref().map(|c| {
+            if backend.contains("omnivoice") {
+                ab_tts::sanitize_omnivoice_instruct(&c.voice_prompt)
+                    .unwrap_or_else(|| default_omnivoice_prompt_for_character(c))
+            } else {
+                fallback_voice_prompt_for_character(c)
+            }
+        })
+    };
+
+    // CosyVoice 3에서 내장 성우를 명시했거나 OmniVoice에서 속성을 명시한 경우 기존 앵커 복제를 덮어쓰지 않도록 우선 존중
+    let suppress_anchor_for_override = (backend.contains("cosyvoice3") && explicit_preset.is_some())
+        || (backend.contains("omnivoice") && explicit_prompt.is_some());
+
+    let mut staged_anchor_wav: Option<PathBuf> = if suppress_anchor_for_override {
+        None
+    } else {
+        char_opt
+            .as_ref()
+            .filter(|c| !c.anchor_wav_path.is_empty())
+            .map(|c| PathBuf::from(&c.anchor_wav_path))
+            .filter(|p| p.exists())
+    };
     if backend_supports_wav_cloning(&backend) {
         if let (Some(c), Some(p)) = (char_opt.as_ref(), staged_anchor_wav.as_ref()) {
             if p.parent() != Some(voices_dir.as_path()) {
@@ -4496,7 +4633,7 @@ pub async fn resynth_single_chunk(
         }
     }
 
-    let seed = Utc::now().timestamp_millis() % 100_000;
+    let seed = (Utc::now().timestamp_millis() % 899_999).abs() + 100_000;
     let req = SynthRequest {
         text: input.tts_input_text.clone(),
         lang: chunk_lang.clone(),
@@ -4507,41 +4644,28 @@ pub async fn resynth_single_chunk(
             .as_ref()
             .filter(|c| !c.anchor_transcript.is_empty())
             .map(|c| c.anchor_transcript.clone()),
-        preset_slot: char_opt.as_ref().and_then(|c| {
-            c.preset_fallback.clone().or_else(|| {
-                default_preset_for_backend(&backend, &chunk_lang, &c.gender, &c.age_band, 0)
-            })
-        }),
-        voice_prompt: char_opt.as_ref().map(|c| {
-            if backend.contains("omnivoice") {
-                ab_tts::sanitize_omnivoice_instruct(&c.voice_prompt)
-                    .unwrap_or_else(|| default_omnivoice_prompt_for_character(c))
-            } else {
-                fallback_voice_prompt_for_character(c)
-            }
-        }),
+        preset_slot: eff_preset.clone(),
+        voice_prompt: eff_prompt.clone(),
         seed,
         temperature: saved_expert.temperature.unwrap_or(0.65),
         speed_rate: input.speed_rate as f32,
         expert: saved_expert,
     };
 
-    let srv = CrispAsrTtsServer::start_adaptive(&CrispAsrTtsLaunchConfig {
-        gpu_binary: crisp_gpu,
-        cpu_binary: cpu_bin,
-        backend,
-        model_path,
+    let (synth, active_device) = synthesize_with_warm_preview_tts(
+        &app,
+        &state,
+        &spec,
+        &backend,
+        &model_path,
         codec_path,
-        voice_dir: Some(voices_dir),
+        Some(voices_dir),
         default_voice_file,
-        default_lang: chunk_lang.clone(),
-        threads: state.effective_threads(),
-        try_gpu: state.should_try_gpu(),
-    })
-    .await
-    .map_err(err_str)?;
-
-    let synth = srv.engine().synthesize(&req).await.map_err(err_str)?;
+        &chunk_lang,
+        "chunk_edit",
+        &req,
+    )
+    .await?;
 
     let pcm_24k =
         resample_mono(&synth.samples, synth.sample_rate, INTERNAL_SAMPLE_RATE).map_err(err_str)?;
@@ -4551,16 +4675,63 @@ pub async fn resynth_single_chunk(
         .join(immutable_chunk_wav_name(chapter_idx, seq_idx, &hash, seed));
     let dur_ms = write_wav_f32_mono(&wav_path, &pcm_24k, INTERNAL_SAMPLE_RATE).map_err(err_str)?;
     let wav_str = wav_path.to_string_lossy().to_string();
+    let audio_data_url = wav_file_to_data_url(&wav_path);
+    let eff_pause_ms = input.pause_after_ms.unwrap_or(prev_pause_ms).clamp(0, 5000);
+    let model_label = format!("{} ({})", spec.display_name, active_device.to_uppercase());
 
-    {
+    let (created_take, total_take_count) = {
         let conn = pdb.conn.lock().await;
+
+        // 기존 음성이 있었는데 아직 #1 최초본 기록이 없다면 먼저 최초본을 영구 보존
+        if let Some(ref existing_wp) = prev_wav {
+            if !existing_wp.trim().is_empty() {
+                let _ = ensure_initial_chunk_take(
+                    &conn,
+                    &NewChunkTakeInput {
+                        chunk_id: &input.chunk_id,
+                        wav_path: existing_wp,
+                        duration_ms: prev_dur_ms,
+                        model_id: None,
+                        model_name: None,
+                        speaker_id: &prev_speaker_id,
+                        preset_slot: None,
+                        voice_prompt: None,
+                        tts_input_text: &prev_tts_text,
+                        speed_rate: prev_speed,
+                        pause_after_ms: prev_pause_ms,
+                    },
+                );
+            }
+        }
+
+        // 새 편집본을 2차, 3차... 버전으로 이력에 누적 추가
+        let take = append_chunk_take(
+            &conn,
+            &NewChunkTakeInput {
+                chunk_id: &input.chunk_id,
+                wav_path: &wav_str,
+                duration_ms: dur_ms,
+                model_id: Some(&spec.model_id),
+                model_name: Some(&model_label),
+                speaker_id: &input.speaker_id,
+                preset_slot: eff_preset.as_deref(),
+                voice_prompt: eff_prompt.as_deref(),
+                tts_input_text: &input.tts_input_text,
+                speed_rate: input.speed_rate,
+                pause_after_ms: eff_pause_ms,
+            },
+            None,
+        )
+        .map_err(err_str)?;
+
         if input.update_display_text {
             conn.execute(
                 "UPDATE chunks
                  SET display_text = ?1, tts_input_text = ?2, verify_ref_text = ?2, content_hash = ?3,
-                     speaker_id = ?4, emotion = ?5, speed_rate = ?6,
-                     prev_wav_path = ?7, wav_path = ?8, actual_duration_ms = ?9, status = 'Passed'
-                 WHERE chunk_id = ?10",
+                     speaker_id = ?4, emotion = ?5, speed_rate = ?6, pause_after_ms = ?7,
+                     prev_wav_path = ?8, wav_path = ?9, actual_duration_ms = ?10,
+                     status = 'Passed', last_reason = NULL
+                 WHERE chunk_id = ?11",
                 params![
                     input.display_text,
                     input.tts_input_text,
@@ -4568,6 +4739,7 @@ pub async fn resynth_single_chunk(
                     input.speaker_id,
                     input.emotion.as_str(),
                     input.speed_rate,
+                    eff_pause_ms,
                     prev_wav,
                     wav_str,
                     dur_ms,
@@ -4579,15 +4751,17 @@ pub async fn resynth_single_chunk(
             conn.execute(
                 "UPDATE chunks
                  SET tts_input_text = ?1, verify_ref_text = ?1, content_hash = ?2,
-                     speaker_id = ?3, emotion = ?4, speed_rate = ?5,
-                     prev_wav_path = ?6, wav_path = ?7, actual_duration_ms = ?8, status = 'Passed'
-                 WHERE chunk_id = ?9",
+                     speaker_id = ?3, emotion = ?4, speed_rate = ?5, pause_after_ms = ?6,
+                     prev_wav_path = ?7, wav_path = ?8, actual_duration_ms = ?9,
+                     status = 'Passed', last_reason = NULL
+                 WHERE chunk_id = ?10",
                 params![
                     input.tts_input_text,
                     hash,
                     input.speaker_id,
                     input.emotion.as_str(),
                     input.speed_rate,
+                    eff_pause_ms,
                     prev_wav,
                     wav_str,
                     dur_ms,
@@ -4596,13 +4770,62 @@ pub async fn resynth_single_chunk(
             )
             .map_err(|e| e.to_string())?;
         }
-    }
+
+        let cnt: i32 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM chunk_takes WHERE chunk_id = ?1",
+                params![input.chunk_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(take.take_index);
+        (take, cnt)
+    };
 
     Ok(ResynthResult {
         wav_path: wav_str,
         prev_wav_path: prev_wav,
         actual_duration_ms: dur_ms,
+        take_id: created_take.take_id,
+        take_index: created_take.take_index,
+        take_count: total_take_count,
+        model_name: model_label,
+        audio_data_url,
     })
+}
+
+/// 문장별 저장된 전체 음성 버전 목록 조회 (최초본 #1 · 2차 수정 · 3차 수정...)
+#[tauri::command]
+pub async fn list_chunk_takes_cmd(
+    state: State<'_, AppState>,
+    project_id: String,
+    chunk_id: String,
+) -> Result<Vec<ChunkTakeDto>, String> {
+    let db_path = state
+        .current_data_root()
+        .join("workspaces")
+        .join(&project_id)
+        .join("project.sqlite");
+    let pdb = DbHandle::open_project(&db_path).map_err(err_str)?;
+    let conn = pdb.conn.lock().await;
+    list_chunk_takes(&conn, &chunk_id).map_err(err_str)
+}
+
+/// 저장된 여러 버전 중 마음에 드는 버전을 현재 적용 음성으로 선택 (모든 버전 보존 · 별도 되돌리기 불필요)
+#[tauri::command]
+pub async fn select_chunk_take_cmd(
+    state: State<'_, AppState>,
+    project_id: String,
+    chunk_id: String,
+    take_id: String,
+) -> Result<ChunkTakeDto, String> {
+    let db_path = state
+        .current_data_root()
+        .join("workspaces")
+        .join(&project_id)
+        .join("project.sqlite");
+    let pdb = DbHandle::open_project(&db_path).map_err(err_str)?;
+    let mut conn = pdb.conn.lock().await;
+    select_chunk_take_tx(&mut conn, &chunk_id, &take_id).map_err(err_str)
 }
 
 #[tauri::command]
@@ -4940,17 +5163,132 @@ pub async fn reveal_in_windows_explorer(file_path: String) -> Result<(), String>
     Ok(())
 }
 
+/// 프로젝트 삭제 전 보관된 최초본·수정본 음성 파일 수와 용량 조회
 #[tauri::command]
-pub async fn trash_project(state: State<'_, AppState>, project_id: String) -> Result<(), String> {
+pub async fn inspect_project_storage(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<ProjectStorageInfo, String> {
+    let summary = {
+        let conn = state.global_db.conn.lock().await;
+        list_projects_index(&conn)
+            .map_err(err_str)?
+            .into_iter()
+            .find(|p| p.project_id == project_id)
+    };
     let dir = state.current_data_root().join("workspaces").join(&project_id);
-    trash_path_safe(&dir).map_err(err_str)?;
+    let mut takes_count = 0usize;
+    let db_path = dir.join("project.sqlite");
+    if db_path.exists() {
+        if let Ok(pdb) = DbHandle::open_project(&db_path) {
+            let conn = pdb.conn.lock().await;
+            if let Ok(takes) = list_all_project_takes(&conn) {
+                takes_count = takes.len();
+            }
+        }
+    }
+    if takes_count == 0 {
+        if let Ok(rd) = std::fs::read_dir(dir.join("chunks")) {
+            takes_count = rd
+                .flatten()
+                .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("wav"))
+                .count();
+        }
+    }
+    let saved_audio_bytes = dir_size_bytes(&dir.join("chunks"))
+        + dir_size_bytes(&dir.join("voices"))
+        + dir_size_bytes(&dir.join("chapter_cache"));
+
+    Ok(ProjectStorageInfo {
+        project_id: project_id.clone(),
+        title: summary
+            .as_ref()
+            .map(|s| s.title.clone())
+            .unwrap_or_else(|| project_id),
+        takes_count,
+        saved_audio_bytes,
+        last_output_path: summary.and_then(|s| s.last_output_path),
+    })
+}
+
+/// 프로젝트 삭제:
+/// - delete_saved_takes = true(기본): 최초본·수정본 저장 음성까지 함께 휴지통으로 삭제
+/// - delete_saved_takes = false: 최초본·수정본 WAV 및 이력을 `saved_takes/<프로젝트>/`로 안전 보관한 뒤 프로젝트만 삭제
+#[tauri::command]
+pub async fn trash_project(
+    state: State<'_, AppState>,
+    project_id: String,
+    delete_saved_takes: Option<bool>,
+) -> Result<Option<String>, String> {
+    let dir = state.current_data_root().join("workspaces").join(&project_id);
+    let title = {
+        let conn = state.global_db.conn.lock().await;
+        list_projects_index(&conn)
+            .ok()
+            .and_then(|list| list.into_iter().find(|p| p.project_id == project_id))
+            .map(|p| p.title)
+            .unwrap_or_else(|| project_id.clone())
+    };
+
+    let mut preserved_dir_out: Option<String> = None;
+    if delete_saved_takes == Some(false) && dir.exists() {
+        let safe_title: String = title
+            .chars()
+            .map(|c| {
+                if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .collect::<String>()
+            .trim()
+            .to_string();
+        let short_id = &project_id[..project_id.len().min(8)];
+        let stamp = Utc::now().format("%Y%m%d_%H%M%S");
+        let archive_dir = state
+            .current_data_root()
+            .join("saved_takes")
+            .join(format!("{}_{}_{}", safe_title, short_id, stamp));
+        let archive_chunks = archive_dir.join("chunks");
+        std::fs::create_dir_all(&archive_chunks).map_err(|e| e.to_string())?;
+
+        // 최초본·수정본 WAV 일괄 보존
+        if let Ok(rd) = std::fs::read_dir(dir.join("chunks")) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_file() {
+                    if let Some(name) = p.file_name() {
+                        let _ = std::fs::copy(&p, archive_chunks.join(name));
+                    }
+                }
+            }
+        }
+        // 버전 이력 메타데이터 JSON 보존
+        let db_path = dir.join("project.sqlite");
+        if db_path.exists() {
+            if let Ok(pdb) = DbHandle::open_project(&db_path) {
+                let conn = pdb.conn.lock().await;
+                if let Ok(takes) = list_all_project_takes(&conn) {
+                    if let Ok(json) = serde_json::to_string_pretty(&takes) {
+                        let _ = std::fs::write(archive_dir.join("takes_manifest.json"), json);
+                    }
+                }
+            }
+        }
+        preserved_dir_out = Some(archive_dir.to_string_lossy().to_string());
+    }
+
+    if dir.exists() {
+        trash_path_safe(&dir).map_err(err_str)?;
+    }
     let conn = state.global_db.conn.lock().await;
     conn.execute(
         "DELETE FROM projects_index WHERE project_id = ?1",
         params![project_id],
     )
     .map_err(|e| e.to_string())?;
-    Ok(())
+    Ok(preserved_dir_out)
 }
 
 // =========================================================================

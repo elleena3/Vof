@@ -1297,6 +1297,17 @@ pub fn gc_orphan_audio_files(project_dir: &Path, conn: &Connection) -> Result<u6
         }
     }
     {
+        if let Ok(mut stmt) = conn.prepare("SELECT wav_path FROM chunk_takes") {
+            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                for p in rows.flatten() {
+                    if !p.trim().is_empty() {
+                        keep.insert(PathBuf::from(p));
+                    }
+                }
+            }
+        }
+    }
+    {
         let mut stmt = conn.prepare("SELECT m4a_path FROM chapter_cache")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         for p in rows.flatten() {
@@ -1381,6 +1392,7 @@ mod tests {
             actual_duration_ms: Some(500),
             sync_start_ms: None,
             sync_end_ms: None,
+            take_count: 1,
         };
 
         let first = build_or_reuse_chapter_cache(
@@ -1460,6 +1472,7 @@ mod tests {
             actual_duration_ms: Some(1800),
             sync_start_ms: Some(1000),
             sync_end_ms: Some(2000),
+            take_count: 1,
         };
         let c2 = StudioChunkDto {
             chunk_id: "ch1_seq0002".into(),
@@ -1560,6 +1573,7 @@ mod tests {
             actual_duration_ms: None,
             sync_start_ms: None,
             sync_end_ms: None,
+            take_count: 1,
         };
         let same_spk = StudioChunkDto {
             chunk_id: "ch1_seq0002".into(),

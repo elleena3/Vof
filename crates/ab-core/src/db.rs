@@ -1,6 +1,6 @@
 use crate::types::{
-    ChapterDto, CharacterDto, ChunkStatus, EmotionTag, GlobalVoiceDto, ProjectSummary,
-    StudioChunkDto,
+    ChapterDto, CharacterDto, ChunkStatus, ChunkTakeDto, EmotionTag, GlobalVoiceDto,
+    ProjectSummary, StudioChunkDto,
 };
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
@@ -11,7 +11,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 pub const CURRENT_GLOBAL_DB_VERSION: i32 = 1;
-pub const CURRENT_PROJECT_DB_VERSION: i32 = 2;
+pub const CURRENT_PROJECT_DB_VERSION: i32 = 3;
 
 #[derive(Clone)]
 pub struct DbHandle {
@@ -250,7 +250,26 @@ fn migrate_project_db(conn: &Connection, from_ver: i32) -> Result<()> {
             payload_json TEXT NOT NULL,
             referenced_wavs_json TEXT NOT NULL DEFAULT '[]',
             created_at TEXT NOT NULL
-        );",
+        );
+
+        CREATE TABLE IF NOT EXISTS chunk_takes (
+            take_id TEXT PRIMARY KEY,
+            chunk_id TEXT NOT NULL,
+            take_index INTEGER NOT NULL,
+            label TEXT NOT NULL,
+            wav_path TEXT NOT NULL,
+            duration_ms INTEGER NOT NULL DEFAULT 0,
+            model_id TEXT,
+            model_name TEXT,
+            speaker_id TEXT NOT NULL,
+            preset_slot TEXT,
+            voice_prompt TEXT,
+            tts_input_text TEXT NOT NULL,
+            speed_rate REAL NOT NULL DEFAULT 1.0,
+            pause_after_ms INTEGER NOT NULL DEFAULT 300,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_chunk_takes_chunk ON chunk_takes(chunk_id, take_index);",
     )?;
 
     // v1 -> v2 안전 무손실 마이그레이션: 기존 프로젝트의 chunks 테이블에 자막 싱크 타임코드 컬럼 추가
@@ -265,6 +284,50 @@ fn migrate_project_db(conn: &Connection, from_ver: i32) -> Result<()> {
         }
         if !existing_cols.iter().any(|c| c == "sync_end_ms") {
             conn.execute_batch("ALTER TABLE chunks ADD COLUMN sync_end_ms INTEGER;")?;
+        }
+    }
+
+    // v2 -> v3 안전 마이그레이션: 기존에 이미 생성된 문장 WAV를 #1 '최초본'으로 chunk_takes에 자동 등록
+    if from_ver > 0 && from_ver < 3 {
+        let now = Utc::now().to_rfc3339();
+        let mut stmt = conn.prepare(
+            "SELECT chunk_id, wav_path, COALESCE(actual_duration_ms, 0), speaker_id, tts_input_text, speed_rate, pause_after_ms
+             FROM chunks
+             WHERE wav_path IS NOT NULL AND TRIM(wav_path) != ''",
+        )?;
+        let rows: Vec<(String, String, i64, String, String, f64, i32)> = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
+        for (cid, wp, dur, spk, txt, spd, pause) in rows {
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM chunk_takes WHERE chunk_id = ?1",
+                    params![cid],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if exists == 0 {
+                let tid = format!("{}_t01", cid);
+                let _ = conn.execute(
+                    "INSERT OR IGNORE INTO chunk_takes (
+                        take_id, chunk_id, take_index, label, wav_path, duration_ms,
+                        model_id, model_name, speaker_id, preset_slot, voice_prompt,
+                        tts_input_text, speed_rate, pause_after_ms, created_at
+                     ) VALUES (?1, ?2, 1, '최초본', ?3, ?4, NULL, NULL, ?5, NULL, NULL, ?6, ?7, ?8, ?9)",
+                    params![tid, cid, wp, dur, spk, txt, spd, pause, now],
+                );
+            }
         }
     }
     Ok(())
@@ -469,7 +532,8 @@ pub fn get_chapter_chunks(
                 k.is_monologue, k.speed_rate, k.pause_after_ms, k.display_text,
                 k.tts_input_text, k.verify_ref_text, k.status, k.last_cer,
                 k.last_speaker_sim, k.last_reason, k.wav_path, k.prev_wav_path,
-                k.actual_duration_ms, k.sync_start_ms, k.sync_end_ms
+                k.actual_duration_ms, k.sync_start_ms, k.sync_end_ms,
+                (SELECT COUNT(*) FROM chunk_takes t WHERE t.chunk_id = k.chunk_id)
          FROM chunks k JOIN characters c ON k.speaker_id = c.canonical_id
          WHERE k.chapter_idx = ?1 AND k.status IN ('AmbiguousSpeaker', 'Warning', 'NeedsManualFix', 'RetryScheduled')
          ORDER BY k.seq_idx ASC"
@@ -479,7 +543,8 @@ pub fn get_chapter_chunks(
                 k.is_monologue, k.speed_rate, k.pause_after_ms, k.display_text,
                 k.tts_input_text, k.verify_ref_text, k.status, k.last_cer,
                 k.last_speaker_sim, k.last_reason, k.wav_path, k.prev_wav_path,
-                k.actual_duration_ms, k.sync_start_ms, k.sync_end_ms
+                k.actual_duration_ms, k.sync_start_ms, k.sync_end_ms,
+                (SELECT COUNT(*) FROM chunk_takes t WHERE t.chunk_id = k.chunk_id)
          FROM chunks k JOIN characters c ON k.speaker_id = c.canonical_id
          WHERE k.chapter_idx = ?1
          ORDER BY k.seq_idx ASC"
@@ -513,6 +578,285 @@ pub fn get_chapter_chunks(
             actual_duration_ms: r.get(21)?,
             sync_start_ms: r.get(22)?,
             sync_end_ms: r.get(23)?,
+            take_count: r.get::<_, i32>(24).unwrap_or(0),
+        })
+    })?;
+    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+}
+
+pub struct NewChunkTakeInput<'a> {
+    pub chunk_id: &'a str,
+    pub wav_path: &'a str,
+    pub duration_ms: i64,
+    pub model_id: Option<&'a str>,
+    pub model_name: Option<&'a str>,
+    pub speaker_id: &'a str,
+    pub preset_slot: Option<&'a str>,
+    pub voice_prompt: Option<&'a str>,
+    pub tts_input_text: &'a str,
+    pub speed_rate: f64,
+    pub pause_after_ms: i32,
+}
+
+/// 최초본(#1)이 아직 기록되지 않은 문장에 최초 녹음본을 안전하게 보존합니다.
+/// 이미 #1 최초본이 존재하면 덮어쓰지 않고 그대로 유지합니다.
+pub fn ensure_initial_chunk_take(
+    conn: &Connection,
+    input: &NewChunkTakeInput<'_>,
+) -> Result<bool> {
+    if input.wav_path.trim().is_empty() {
+        return Ok(false);
+    }
+    let existing_cnt: i32 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM chunk_takes WHERE chunk_id = ?1",
+            params![input.chunk_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if existing_cnt > 0 {
+        return Ok(false);
+    }
+    let take_id = format!("{}_t01", input.chunk_id);
+    conn.execute(
+        "INSERT INTO chunk_takes (
+            take_id, chunk_id, take_index, label, wav_path, duration_ms,
+            model_id, model_name, speaker_id, preset_slot, voice_prompt,
+            tts_input_text, speed_rate, pause_after_ms, created_at
+         ) VALUES (?1, ?2, 1, '최초본', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        params![
+            take_id,
+            input.chunk_id,
+            input.wav_path,
+            input.duration_ms,
+            input.model_id,
+            input.model_name,
+            input.speaker_id,
+            input.preset_slot,
+            input.voice_prompt,
+            input.tts_input_text,
+            input.speed_rate,
+            input.pause_after_ms,
+            Utc::now().to_rfc3339(),
+        ],
+    )?;
+    Ok(true)
+}
+
+/// 문장 편집 후 새 버전(#2 2차 수정, #3 3차 수정...)을 이력에 누적 추가합니다.
+/// (기존 wav가 있었는데 아직 #1 최초본 기록이 없다면 먼저 #1 최초본을 자동 보존한 뒤 #2를 추가합니다.)
+pub fn append_chunk_take(
+    conn: &Connection,
+    input: &NewChunkTakeInput<'_>,
+    custom_label: Option<&str>,
+) -> Result<ChunkTakeDto> {
+    let max_idx: i32 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(take_index), 0) FROM chunk_takes WHERE chunk_id = ?1",
+            params![input.chunk_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let next_idx = max_idx + 1;
+    let label = custom_label
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| {
+            if next_idx == 1 {
+                "최초본".to_string()
+            } else {
+                format!("{}차 수정", next_idx)
+            }
+        });
+    let take_id = format!(
+        "{}_t{:02}_{}",
+        input.chunk_id,
+        next_idx,
+        &uuid::Uuid::new_v4().to_string()[..6]
+    );
+    let now = Utc::now().to_rfc3339();
+    conn.execute(
+        "INSERT INTO chunk_takes (
+            take_id, chunk_id, take_index, label, wav_path, duration_ms,
+            model_id, model_name, speaker_id, preset_slot, voice_prompt,
+            tts_input_text, speed_rate, pause_after_ms, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+        params![
+            take_id,
+            input.chunk_id,
+            next_idx,
+            label,
+            input.wav_path,
+            input.duration_ms,
+            input.model_id,
+            input.model_name,
+            input.speaker_id,
+            input.preset_slot,
+            input.voice_prompt,
+            input.tts_input_text,
+            input.speed_rate,
+            input.pause_after_ms,
+            now,
+        ],
+    )?;
+    Ok(ChunkTakeDto {
+        take_id,
+        chunk_id: input.chunk_id.to_string(),
+        take_index: next_idx,
+        label,
+        wav_path: input.wav_path.to_string(),
+        duration_ms: input.duration_ms,
+        model_id: input.model_id.map(|s| s.to_string()),
+        model_name: input.model_name.map(|s| s.to_string()),
+        speaker_id: input.speaker_id.to_string(),
+        preset_slot: input.preset_slot.map(|s| s.to_string()),
+        voice_prompt: input.voice_prompt.map(|s| s.to_string()),
+        tts_input_text: input.tts_input_text.to_string(),
+        speed_rate: input.speed_rate,
+        pause_after_ms: input.pause_after_ms,
+        created_at: now,
+        is_active: true,
+    })
+}
+
+/// 특정 문장의 전체 저장 버전 목록 조회 (최초본 #1 → 2차 수정 → 3차 수정 순)
+pub fn list_chunk_takes(conn: &Connection, chunk_id: &str) -> Result<Vec<ChunkTakeDto>> {
+    let active_wav: Option<String> = conn
+        .query_row(
+            "SELECT wav_path FROM chunks WHERE chunk_id = ?1",
+            params![chunk_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let mut stmt = conn.prepare(
+        "SELECT take_id, chunk_id, take_index, label, wav_path, duration_ms,
+                model_id, model_name, speaker_id, preset_slot, voice_prompt,
+                tts_input_text, speed_rate, pause_after_ms, created_at
+         FROM chunk_takes
+         WHERE chunk_id = ?1
+         ORDER BY take_index ASC",
+    )?;
+    let rows = stmt.query_map(params![chunk_id], |r| {
+        let wp: String = r.get(4)?;
+        let is_active = active_wav.as_deref() == Some(wp.as_str());
+        Ok(ChunkTakeDto {
+            take_id: r.get(0)?,
+            chunk_id: r.get(1)?,
+            take_index: r.get(2)?,
+            label: r.get(3)?,
+            wav_path: wp,
+            duration_ms: r.get(5)?,
+            model_id: r.get(6)?,
+            model_name: r.get(7)?,
+            speaker_id: r.get(8)?,
+            preset_slot: r.get(9)?,
+            voice_prompt: r.get(10)?,
+            tts_input_text: r.get(11)?,
+            speed_rate: r.get(12)?,
+            pause_after_ms: r.get(13)?,
+            created_at: r.get(14)?,
+            is_active,
+        })
+    })?;
+    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+}
+
+/// 저장된 여러 버전 중 마음에 드는 하나를 현재 오디오북 적용본으로 전환 (모든 버전은 그대로 보존)
+pub fn select_chunk_take_tx(
+    conn: &mut Connection,
+    chunk_id: &str,
+    take_id: &str,
+) -> Result<ChunkTakeDto> {
+    let tx = conn.transaction()?;
+    let take: ChunkTakeDto = tx
+        .query_row(
+            "SELECT take_id, chunk_id, take_index, label, wav_path, duration_ms,
+                    model_id, model_name, speaker_id, preset_slot, voice_prompt,
+                    tts_input_text, speed_rate, pause_after_ms, created_at
+             FROM chunk_takes
+             WHERE chunk_id = ?1 AND take_id = ?2",
+            params![chunk_id, take_id],
+            |r| {
+                Ok(ChunkTakeDto {
+                    take_id: r.get(0)?,
+                    chunk_id: r.get(1)?,
+                    take_index: r.get(2)?,
+                    label: r.get(3)?,
+                    wav_path: r.get(4)?,
+                    duration_ms: r.get(5)?,
+                    model_id: r.get(6)?,
+                    model_name: r.get(7)?,
+                    speaker_id: r.get(8)?,
+                    preset_slot: r.get(9)?,
+                    voice_prompt: r.get(10)?,
+                    tts_input_text: r.get(11)?,
+                    speed_rate: r.get(12)?,
+                    pause_after_ms: r.get(13)?,
+                    created_at: r.get(14)?,
+                    is_active: true,
+                })
+            },
+        )
+        .map_err(|_| anyhow!("선택한 음성 버전을 찾을 수 없습니다."))?;
+
+    if !Path::new(&take.wav_path).exists() {
+        return Err(anyhow!(
+            "선택한 버전의 WAV 파일이 디스크에 존재하지 않습니다: {}",
+            take.wav_path
+        ));
+    }
+
+    let hash = content_hash_str(&take.tts_input_text);
+    tx.execute(
+        "UPDATE chunks
+         SET wav_path = ?1, actual_duration_ms = ?2, tts_input_text = ?3, verify_ref_text = ?3,
+             content_hash = ?4, speaker_id = ?5, speed_rate = ?6, pause_after_ms = ?7,
+             status = 'Passed', last_reason = NULL
+         WHERE chunk_id = ?8",
+        params![
+            take.wav_path,
+            take.duration_ms,
+            take.tts_input_text,
+            hash,
+            take.speaker_id,
+            take.speed_rate,
+            take.pause_after_ms,
+            chunk_id,
+        ],
+    )?;
+    tx.commit()?;
+    Ok(take)
+}
+
+/// 프로젝트 전체에 저장된 모든 최초본·수정본 버전 목록 조회 (삭제 전 용량 안내 및 보존 백업용)
+pub fn list_all_project_takes(conn: &Connection) -> Result<Vec<ChunkTakeDto>> {
+    let mut stmt = conn.prepare(
+        "SELECT t.take_id, t.chunk_id, t.take_index, t.label, t.wav_path, t.duration_ms,
+                t.model_id, t.model_name, t.speaker_id, t.preset_slot, t.voice_prompt,
+                t.tts_input_text, t.speed_rate, t.pause_after_ms, t.created_at,
+                CASE WHEN k.wav_path = t.wav_path THEN 1 ELSE 0 END
+         FROM chunk_takes t
+         LEFT JOIN chunks k ON k.chunk_id = t.chunk_id
+         ORDER BY t.chunk_id ASC, t.take_index ASC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(ChunkTakeDto {
+            take_id: r.get(0)?,
+            chunk_id: r.get(1)?,
+            take_index: r.get(2)?,
+            label: r.get(3)?,
+            wav_path: r.get(4)?,
+            duration_ms: r.get(5)?,
+            model_id: r.get(6)?,
+            model_name: r.get(7)?,
+            speaker_id: r.get(8)?,
+            preset_slot: r.get(9)?,
+            voice_prompt: r.get(10)?,
+            tts_input_text: r.get(11)?,
+            speed_rate: r.get(12)?,
+            pause_after_ms: r.get(13)?,
+            created_at: r.get(14)?,
+            is_active: r.get::<_, i32>(15).unwrap_or(0) != 0,
         })
     })?;
     rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)

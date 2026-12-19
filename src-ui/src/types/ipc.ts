@@ -243,6 +243,45 @@ export interface StudioChunkDto {
   actual_duration_ms: number | null;
   sync_start_ms?: number | null;
   sync_end_ms?: number | null;
+  take_count?: number;
+}
+
+export interface ChunkTakeDto {
+  take_id: string;
+  chunk_id: string;
+  take_index: number;
+  label: string;
+  wav_path: string;
+  duration_ms: number;
+  model_id: string | null;
+  model_name: string | null;
+  speaker_id: string;
+  preset_slot: string | null;
+  voice_prompt: string | null;
+  tts_input_text: string;
+  speed_rate: number;
+  pause_after_ms: number;
+  created_at: string;
+  is_active: boolean;
+}
+
+export interface ResynthResult {
+  wav_path: string;
+  prev_wav_path: string | null;
+  actual_duration_ms: number;
+  take_id: string;
+  take_index: number;
+  take_count: number;
+  model_name: string;
+  audio_data_url?: string | null;
+}
+
+export interface ProjectStorageInfo {
+  project_id: string;
+  title: string;
+  takes_count: number;
+  saved_audio_bytes: number;
+  last_output_path: string | null;
 }
 
 export interface GlobalVoiceDto {

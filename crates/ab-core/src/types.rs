@@ -463,6 +463,28 @@ pub struct StudioChunkDto {
     pub sync_start_ms: Option<i64>,
     #[serde(default)]
     pub sync_end_ms: Option<i64>,
+    #[serde(default)]
+    pub take_count: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChunkTakeDto {
+    pub take_id: String,
+    pub chunk_id: String,
+    pub take_index: i32,
+    pub label: String,
+    pub wav_path: String,
+    pub duration_ms: i64,
+    pub model_id: Option<String>,
+    pub model_name: Option<String>,
+    pub speaker_id: String,
+    pub preset_slot: Option<String>,
+    pub voice_prompt: Option<String>,
+    pub tts_input_text: String,
+    pub speed_rate: f64,
+    pub pause_after_ms: i32,
+    pub created_at: String,
+    pub is_active: bool,
 }
 
 impl StudioChunkDto {

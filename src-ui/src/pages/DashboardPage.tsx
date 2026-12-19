@@ -9,10 +9,16 @@ import {
   Play,
   Cpu,
   Zap,
+  AlertTriangle,
 } from "lucide-react";
 import { useAppStore } from "../stores/appStore";
 import { ipc, isTauriEnv } from "../lib/tauri";
-import type { ProjectDetailsDto, ProjectSummary, StudioChunkDto } from "../types/ipc";
+import type {
+  ProjectDetailsDto,
+  ProjectStorageInfo,
+  ProjectSummary,
+  StudioChunkDto,
+} from "../types/ipc";
 
 export function DashboardPage() {
   const {
@@ -31,6 +37,9 @@ export function DashboardPage() {
   const [pasteBody, setPasteBody] = useState("");
   const [pasteMode, setPasteMode] = useState<"auto" | "book" | "script" | "subtitle">("auto");
   const [busy, setBusy] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<ProjectStorageInfo | null>(null);
+  const [deleteSavedTakes, setDeleteSavedTakes] = useState<boolean>(true);
+  const [deleteBusy, setDeleteBusy] = useState<boolean>(false);
 
   const openProjectInWizard = async (summary: ProjectSummary, step?: 1 | 2 | 3 | 4 | 5) => {
     const details = await ipc<ProjectDetailsDto>("get_project_details", {
@@ -152,13 +161,47 @@ export function DashboardPage() {
     }
   };
 
-  const handleTrash = async (projectId: string) => {
+  const handleRequestDeleteProject = async (p: ProjectSummary) => {
     try {
-      await ipc("trash_project", { projectId });
+      const info = await ipc<ProjectStorageInfo>("inspect_project_storage", {
+        projectId: p.project_id,
+      });
+      setDeleteTarget(info);
+      setDeleteSavedTakes(true);
+    } catch {
+      setDeleteTarget({
+        project_id: p.project_id,
+        title: p.title,
+        takes_count: 0,
+        saved_audio_bytes: 0,
+        last_output_path: p.last_output_path,
+      });
+      setDeleteSavedTakes(true);
+    }
+  };
+
+  const handleConfirmDeleteProject = async () => {
+    if (!deleteTarget) return;
+    setDeleteBusy(true);
+    try {
+      const preservedDir = await ipc<string | null>("trash_project", {
+        projectId: deleteTarget.project_id,
+        deleteSavedTakes,
+      });
+      setDeleteTarget(null);
       await refreshProjects();
-      showToast("info", "프로젝트를 Windows 휴지통으로 안전하게 옮겼습니다.");
+      if (preservedDir) {
+        showToast(
+          "pass",
+          `프로젝트를 삭제했고, 최초본·수정본 음성 저장본은 보존 폴더에 안전하게 보관했습니다: ${preservedDir}`
+        );
+      } else {
+        showToast("info", "프로젝트와 저장된 최초본·수정본 음성을 Windows 휴지통으로 옮겼습니다.");
+      }
     } catch (e) {
       showToast("error", String(e));
+    } finally {
+      setDeleteBusy(false);
     }
   };
 
@@ -365,9 +408,9 @@ export function DashboardPage() {
                     )}
                   </div>
                   <button
-                    onClick={() => handleTrash(p.project_id)}
+                    onClick={() => handleRequestDeleteProject(p)}
                     className="p-1.5 rounded-lg text-[var(--color-text-muted)] hover:text-[var(--color-status-fail)] hover:bg-[var(--color-bg-elevated)]"
-                    title="휴지통으로 이동"
+                    title="프로젝트 삭제"
                   >
                     <Trash2 className="w-4 h-4" />
                   </button>
@@ -377,6 +420,75 @@ export function DashboardPage() {
           </div>
         )}
       </section>
+
+      {/* 프로젝트 삭제 동의 모달 (최초본·수정본 저장본 함께 삭제 여부 확인) */}
+      {deleteTarget && (
+        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-2xl bg-[var(--color-bg-surface)] border border-[var(--color-border-strong)] p-5 space-y-4 shadow-2xl">
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="w-5 h-5 text-[var(--color-status-warn)] shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <h3 className="font-extrabold text-base">프로젝트 삭제 확인</h3>
+                <p className="text-xs text-[var(--color-text-secondary)]">
+                  <b>'{deleteTarget.title}'</b> 프로젝트를 내 책장에서 삭제합니다.
+                </p>
+              </div>
+            </div>
+
+            <div className="p-3 rounded-xl bg-[var(--color-bg-elevated)] border border-[var(--color-border-subtle)] text-xs space-y-2">
+              <div className="font-semibold">
+                보관 중인 최초본·수정본 음성:{" "}
+                <span className="text-[var(--color-accent-500)] font-mono">
+                  {deleteTarget.takes_count}개 ({(deleteTarget.saved_audio_bytes / 1e6).toFixed(1)} MB)
+                </span>
+              </div>
+              <label className="flex items-start gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={deleteSavedTakes}
+                  onChange={(e) => setDeleteSavedTakes(e.target.checked)}
+                  className="mt-0.5"
+                />
+                <span>
+                  <b>저장된 최초본·수정본 음성 파일까지 함께 삭제</b>하는 데 동의합니다 (Windows 휴지통 이동)
+                </span>
+              </label>
+              <p className="text-[11px] text-[var(--color-text-muted)]">
+                {deleteSavedTakes
+                  ? "체크 시 작업 폴더의 최초본·수정본 WAV가 모두 휴지통으로 이동합니다. (이미 내보낸 outputs/ 완성 파일은 유지)"
+                  : "체크 해제 시 최초본·수정본 WAV와 버전 목록을 saved_takes/ 백업 폴더로 안전하게 보관한 뒤 프로젝트만 삭제합니다."}
+              </p>
+            </div>
+
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={deleteBusy}
+                onClick={() => setDeleteTarget(null)}
+                className="px-3.5 py-2 rounded-lg bg-[var(--color-bg-elevated)] text-xs font-semibold"
+              >
+                취소
+              </button>
+              <button
+                type="button"
+                disabled={deleteBusy}
+                onClick={handleConfirmDeleteProject}
+                className={`px-4 py-2 rounded-lg text-xs font-extrabold disabled:opacity-50 ${
+                  deleteSavedTakes
+                    ? "bg-[var(--color-status-fail)] text-white"
+                    : "bg-[var(--color-accent-500)] text-[#121316]"
+                }`}
+              >
+                {deleteBusy
+                  ? "처리 중..."
+                  : deleteSavedTakes
+                  ? "동의하고 저장본까지 삭제"
+                  : "저장본 보존 후 프로젝트 삭제"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
